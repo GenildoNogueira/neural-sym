@@ -79,7 +79,8 @@ impl SparseExpert {
         expert_ffn_dim: usize,
     ) -> Result<Self, LlmError> {
         let key = QuantizedMatrix::from_f32(key_f32, expert_ffn_dim, d_model)?;
-        let value = SparseColQuantizedMatrix::from_row_major_f32(value_f32, d_model, expert_ffn_dim)?;
+        let value =
+            SparseColQuantizedMatrix::from_row_major_f32(value_f32, d_model, expert_ffn_dim)?;
         Ok(Self { key, value })
     }
 
@@ -215,7 +216,14 @@ impl SparseMoeFfn {
                 expert_ffn_dim,
             )?);
         }
-        Self::new(d_model, expert_ffn_dim, top_k, neuron_top_k, router, experts)
+        Self::new(
+            d_model,
+            expert_ffn_dim,
+            top_k,
+            neuron_top_k,
+            router,
+            experts,
+        )
     }
 
     #[must_use]
@@ -324,20 +332,21 @@ impl SparseMoeFfn {
                 }
                 if scratch.active_cols.len() > self.neuron_top_k {
                     let keep = self.neuron_top_k;
-                    scratch.active_cols.select_nth_unstable_by(keep - 1, |a, b| {
-                        b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
-                    });
+                    scratch
+                        .active_cols
+                        .select_nth_unstable_by(keep - 1, |a, b| {
+                            b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                        });
                     for &(col, _) in &scratch.active_cols[keep..] {
                         scratch.expert_hidden[col] = 0.0;
                     }
                 }
             }
 
-            let active = expert.value.accumulate_sparse_scaled(
-                &scratch.expert_hidden,
-                gate_weight,
-                out,
-            );
+            let active =
+                expert
+                    .value
+                    .accumulate_sparse_scaled(&scratch.expert_hidden, gate_weight, out);
             cols_active = cols_active.saturating_add(active);
             bytes_read =
                 bytes_read.saturating_add(active.saturating_mul(expert.value.col_stride_bytes()));
@@ -389,10 +398,22 @@ mod tests {
                         (((r * 11 + c * 3 + e) % 17) as f32 - 8.0) * 0.03;
                 }
             }
-            experts.push(SparseExpert::from_f32(&key_w, &val_w, d_model, expert_ffn_dim)?);
+            experts.push(SparseExpert::from_f32(
+                &key_w,
+                &val_w,
+                d_model,
+                expert_ffn_dim,
+            )?);
         }
 
-        SparseMoeFfn::new(d_model, expert_ffn_dim, top_k, neuron_top_k, router, experts)
+        SparseMoeFfn::new(
+            d_model,
+            expert_ffn_dim,
+            top_k,
+            neuron_top_k,
+            router,
+            experts,
+        )
     }
 
     #[test]
@@ -521,9 +542,7 @@ mod tests {
 
         // value identidade por coluna em out[0]: cada coluna j soma 1.0 * act[j]² em out[0]
         let mut val_w = vec![0.0_f32; d * ffn];
-        for col in 0..ffn {
-            val_w[col] = 1.0;
-        }
+        val_w[..ffn].fill(1.0);
 
         let expert = SparseExpert::from_f32(&key_w, &val_w, d, ffn)?;
         let moe = SparseMoeFfn::new(d, ffn, 1, 2, router, vec![expert])?;

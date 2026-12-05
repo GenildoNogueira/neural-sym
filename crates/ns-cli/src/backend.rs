@@ -19,7 +19,7 @@ use crate::config::StorageBackend;
 pub enum MemoryBackend {
     Redb(RedbMemory),
     #[cfg(feature = "tantivy-search")]
-    IndexedRedb(IndexedRedbMemory),
+    IndexedRedb(Box<IndexedRedbMemory>),
 }
 
 impl MemoryBackend {
@@ -142,7 +142,7 @@ fn open_indexed_redb(db_path: &Path, index_dir: &Path) -> Result<MemoryBackend> 
             index_dir.display()
         )
     })?;
-    Ok(MemoryBackend::IndexedRedb(memory))
+    Ok(MemoryBackend::IndexedRedb(Box::new(memory)))
 }
 
 #[cfg(not(feature = "tantivy-search"))]
@@ -199,7 +199,7 @@ impl DeterministicMemory for MemoryBackend {
 pub enum LlmBackend {
     Mock(MockLlm),
     #[cfg(feature = "custom-rwkv")]
-    Rwkv7(Rwkv7Llm),
+    Rwkv7(Box<Rwkv7Llm>),
 }
 
 impl ConstrainedLlm for LlmBackend {

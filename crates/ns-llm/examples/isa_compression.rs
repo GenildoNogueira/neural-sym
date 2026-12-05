@@ -251,12 +251,9 @@ fn run(
         let syms = encode(&isa_action, &bank);
 
         let rt_ok = match decode_one(&syms, &bank) {
-            Ok((decoded, used)) => used == syms.len() && LlmAction::from(decoded) == *action,
+            Ok((decoded, used)) => used == syms.len() && LlmAction::from(decoded) == row.action,
             Err(_) => false,
         };
-        if !rt_ok {
-            acc.roundtrip_errors += 1;
-        }
 
         let mut ptr_hits = 0_usize;
         let mut ptr_misses = 0_usize;

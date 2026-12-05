@@ -355,15 +355,15 @@ impl IsaHeadWeights {
 
     fn project_ptr_k(&self, pooled_hidden: &[f32]) -> Box<[f32]> {
         let mut k = vec![0.0_f32; self.ptr_dim];
-        for r in 0..self.ptr_dim {
-            k[r] = Self::dot_row(&self.ptr_k, r, self.d_model, pooled_hidden);
+        for (r, dst) in k.iter_mut().enumerate() {
+            *dst = Self::dot_row(&self.ptr_k, r, self.d_model, pooled_hidden);
         }
         k.into_boxed_slice()
     }
 
     fn project_ptr_q(&self, h: &[f32], out: &mut [f32]) {
-        for r in 0..self.ptr_dim {
-            out[r] = Self::dot_row(&self.ptr_q, r, self.d_model, h);
+        for (r, dst) in out.iter_mut().enumerate().take(self.ptr_dim) {
+            *dst = Self::dot_row(&self.ptr_q, r, self.d_model, h);
         }
     }
 
@@ -419,13 +419,17 @@ impl EmbeddingTable {
                 .map(|&b| i8::from_ne_bytes([b]))
                 .collect::<Vec<i8>>()
                 .into_boxed_slice();
-            let mut scales = Vec::with_capacity(vocab_size);
-            for chunk in s_view.data().chunks_exact(4) {
-                scales.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-            }
+            let scales: Box<[f32]> = s_view
+                .data()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(f32::from_le_bytes)
+                .collect();
             return Ok(Self::I8 {
                 data,
-                scales: scales.into_boxed_slice(),
+                scales,
                 d_model,
             });
         }
@@ -1987,7 +1991,7 @@ impl Rwkv7Llm {
             }
         }
 
-        for (x_src, out_dst) in c4.x.iter().zip(out_x_outs.into_iter()) {
+        for (x_src, out_dst) in c4.x.iter().zip(out_x_outs) {
             layer_norm_into(x_src, &self.ln_out, eps, out_dst);
         }
         // Mantém `state.scratch.x_out` sincronizado com o 4º token (paridade com `forward_hidden`)
@@ -2585,6 +2589,7 @@ fn shift_into(x: &[f32], dx: &[f32], factor: &[f32], out: &mut [f32]) {
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn prepare_head_vectors(
     k: &[f32],
     k_k: &[f32],
@@ -2611,6 +2616,7 @@ fn prepare_head_vectors(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn wkv7_head_step(
     s_mat: &mut [f32],
     r: &[f32],
@@ -2652,11 +2658,9 @@ fn wkv7_head_step(
 fn dot_f32_lanes(a: &[f32], b: &[f32]) -> f32 {
     const LANES: usize = 8;
     let mut acc = [0.0_f32; LANES];
-    let a_chunks = a.chunks_exact(LANES);
-    let b_chunks = b.chunks_exact(LANES);
-    let a_rem = a_chunks.remainder();
-    let b_rem = b_chunks.remainder();
-    for (ac, bc) in a_chunks.zip(b_chunks) {
+    let (a_chunks, a_rem) = a.as_chunks::<LANES>();
+    let (b_chunks, b_rem) = b.as_chunks::<LANES>();
+    for (ac, bc) in a_chunks.iter().zip(b_chunks) {
         for ((s, &x), &y) in acc.iter_mut().zip(ac).zip(bc) {
             *s += x * y;
         }
@@ -2697,6 +2701,7 @@ pub fn load_vocab_trie(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn group_norm_and_bonus(
     y_head: &[f32],
     r_head: &[f32],
@@ -2759,12 +2764,15 @@ fn read_f32_boxed(
             expected_shape
         )));
     }
-    let expected_len: usize = expected_shape.iter().product();
-    let mut values = Vec::with_capacity(expected_len);
-    for chunk in view.data().chunks_exact(4) {
-        values.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-    }
-    Ok(values.into_boxed_slice())
+    let values: Box<[f32]> = view
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(f32::from_le_bytes)
+        .collect();
+    Ok(values)
 }
 
 #[inline]

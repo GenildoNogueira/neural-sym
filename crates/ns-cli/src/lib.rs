@@ -1,6 +1,7 @@
 pub mod backend;
 pub mod config;
 pub mod dataset_gen;
+pub mod models;
 
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -519,7 +520,7 @@ fn build_rwkv_backend(rwkv_dir: &Path, args: &AskArgs) -> Result<LlmBackend> {
             )
         })?
         .with_max_new_tokens(max_new_tokens);
-    Ok(LlmBackend::Rwkv7(llm))
+    Ok(LlmBackend::Rwkv7(Box::new(llm)))
 }
 
 #[cfg(not(feature = "custom-rwkv"))]
