@@ -7,6 +7,7 @@ use llguidance::toktrie::{TokRxInfo, TokTrie, TokenId};
 use ns_core::action::LlmAction;
 use ns_core::error::LlmPortError;
 use ns_core::fact::{Message, Role};
+use ns_core::models::{QuantChoice, ResolvedModel};
 use ns_core::ports::ConstrainedLlm;
 use safetensors::{Dtype, SafeTensors};
 use serde::{Deserialize, Serialize};
@@ -17,7 +18,7 @@ use crate::isa::{Expect, Op, Sym, decode_one, expect};
 use crate::isa_bank::{
     NeuralEntityBank, SlotFilter, extract_prompt_entities, find_entity_token_span,
 };
-use crate::quant::QuantizedMatrix;
+use crate::quant::{QuantFormat, QuantizedMatrix};
 use crate::{SparseMoeFfn, SparseMoeScratch};
 
 const NEG_EXP_NEG_HALF: f32 = -0.606_530_66;
@@ -1025,12 +1026,35 @@ impl std::fmt::Debug for Rwkv7Llm {
 }
 
 impl Rwkv7Llm {
-    /// Carrega `config.json`, `vocab.bin` e `model.safetensors` gerados por `finetune_rwkv7_g1.py`.
+    /// Carrega o modelo resolvido pelo [`ns_core::models::ModelRegistry`],
+    /// respeitando `resolved.dir` e a política `resolved.quant` (com fallback para `NS_WEIGHT_QUANT`).
     ///
     /// # Errors
     ///
-    /// Retorna [`LlmError`] se algum arquivo estiver ausente, inválido ou se a gramática falhar.
+    /// Retorna [`LlmError`] se algum arquivo estiver ausente, inválido ou se os tensores falharem.
+    pub fn load_resolved(resolved: &ResolvedModel) -> Result<Self, LlmError> {
+        Self::load_dir_with_quant(&resolved.dir, resolved.quant)
+    }
+
+    /// Carrega `config.json`, `vocab.bin` e `model.safetensors` usando `NS_WEIGHT_QUANT` (padrão `q4_large`).
+    ///
+    /// # Errors
+    ///
+    /// Retorna [`LlmError`] se algum arquivo estiver ausente, inválido ou se os tensores falharem.
     pub fn load_dir(dir: impl AsRef<Path>) -> Result<Self, LlmError> {
+        Self::load_dir_with_quant(dir, None)
+    }
+
+    /// Carrega `config.json`, `vocab.bin` e `model.safetensors` aplicando opcionalmente `quant`.
+    /// Quando `quant` é `None`, usa [`QuantFormat::policy_from_env`].
+    ///
+    /// # Errors
+    ///
+    /// Retorna [`LlmError`] se algum arquivo estiver ausente, inválido ou se os tensores falharem.
+    pub fn load_dir_with_quant(
+        dir: impl AsRef<Path>,
+        quant: Option<QuantChoice>,
+    ) -> Result<Self, LlmError> {
         let dir_ref = dir.as_ref();
         let cfg_text = std::fs::read_to_string(dir_ref.join("config.json"))
             .map_err(|err| LlmError::ModelLoad(format!("failed to read config.json: {err}")))?;
@@ -1043,18 +1067,39 @@ impl Rwkv7Llm {
             LlmError::ModelLoad(format!("failed to read model.safetensors: {err}"))
         })?;
 
-        Self::from_parts(cfg, &vocab_bytes, &weights_bytes)
+        let policy = quant.unwrap_or_else(QuantFormat::policy_from_env);
+        Self::from_parts_with_policy(cfg, &vocab_bytes, &weights_bytes, policy)
     }
 
-    /// Constrói o motor completo em RAM a partir de `config`, `vocab.bin` e `model.safetensors`.
+    /// Constrói o motor completo em RAM a partir de `config`, `vocab.bin` e `model.safetensors`
+    /// usando a política configurada em `NS_WEIGHT_QUANT`.
     ///
     /// # Errors
     ///
-    /// Retorna [`LlmError`] se dimensões, vocabulário, tensores ou gramática `llguidance` forem inválidos.
+    /// Retorna [`LlmError`] se dimensões, vocabulário ou tensores forem inválidos.
     pub fn from_parts(
         cfg: Rwkv7Config,
         vocab_bin: &[u8],
         safetensors_bytes: &[u8],
+    ) -> Result<Self, LlmError> {
+        Self::from_parts_with_policy(
+            cfg,
+            vocab_bin,
+            safetensors_bytes,
+            QuantFormat::policy_from_env(),
+        )
+    }
+
+    /// Constrói o motor completo em RAM aplicando explicitamente a política de quantização `policy`.
+    ///
+    /// # Errors
+    ///
+    /// Retorna [`LlmError`] se dimensões, vocabulário ou tensores forem inválidos.
+    pub fn from_parts_with_policy(
+        cfg: Rwkv7Config,
+        vocab_bin: &[u8],
+        safetensors_bytes: &[u8],
+        policy: QuantChoice,
     ) -> Result<Self, LlmError> {
         if cfg.head_dim == 0 || !cfg.d_model.is_multiple_of(cfg.head_dim) {
             return Err(LlmError::InvalidConfig(
@@ -1090,17 +1135,19 @@ impl Rwkv7Llm {
             let v_res = if i > 0 {
                 Some(ValueResidualWeights {
                     v0: read_f32_boxed(&st, &format!("{bp}.tm.v0"), &[d])?,
-                    v1: QuantizedMatrix::load_from_safetensors(
+                    v1: QuantizedMatrix::load_from_safetensors_with_policy(
                         &st,
                         &format!("{bp}.tm.v1.weight"),
                         cfg.v_lora_dim,
                         d,
+                        policy,
                     )?,
-                    v2: QuantizedMatrix::load_from_safetensors(
+                    v2: QuantizedMatrix::load_from_safetensors_with_policy(
                         &st,
                         &format!("{bp}.tm.v2.weight"),
                         d,
                         cfg.v_lora_dim,
+                        policy,
                     )?,
                     lora_dim: cfg.v_lora_dim,
                 })
@@ -1115,68 +1162,78 @@ impl Rwkv7Llm {
                 x_v: read_f32_boxed(&st, &format!("{bp}.tm.x_v"), &[d])?,
                 x_a: read_f32_boxed(&st, &format!("{bp}.tm.x_a"), &[d])?,
                 x_g: read_f32_boxed(&st, &format!("{bp}.tm.x_g"), &[d])?,
-                receptance: QuantizedMatrix::load_from_safetensors(
+                receptance: QuantizedMatrix::load_from_safetensors_with_policy(
                     &st,
                     &format!("{bp}.tm.receptance.weight"),
                     d,
                     d,
+                    policy,
                 )?,
-                key: QuantizedMatrix::load_from_safetensors(
+                key: QuantizedMatrix::load_from_safetensors_with_policy(
                     &st,
                     &format!("{bp}.tm.key.weight"),
                     d,
                     d,
+                    policy,
                 )?,
-                value: QuantizedMatrix::load_from_safetensors(
+                value: QuantizedMatrix::load_from_safetensors_with_policy(
                     &st,
                     &format!("{bp}.tm.value.weight"),
                     d,
                     d,
+                    policy,
                 )?,
-                output: QuantizedMatrix::load_from_safetensors(
+                output: QuantizedMatrix::load_from_safetensors_with_policy(
                     &st,
                     &format!("{bp}.tm.output.weight"),
                     d,
                     d,
+                    policy,
                 )?,
                 w0: read_f32_boxed(&st, &format!("{bp}.tm.w0"), &[d])?,
-                w1: QuantizedMatrix::load_from_safetensors(
+                w1: QuantizedMatrix::load_from_safetensors_with_policy(
                     &st,
                     &format!("{bp}.tm.w1.weight"),
                     cfg.decay_lora_dim,
                     d,
+                    policy,
                 )?,
-                w2: QuantizedMatrix::load_from_safetensors(
+                w2: QuantizedMatrix::load_from_safetensors_with_policy(
                     &st,
                     &format!("{bp}.tm.w2.weight"),
                     d,
                     cfg.decay_lora_dim,
+                    policy,
                 )?,
                 a0: read_f32_boxed(&st, &format!("{bp}.tm.a0"), &[d])?,
-                a1: QuantizedMatrix::load_from_safetensors(
+                a1: QuantizedMatrix::load_from_safetensors_with_policy(
                     &st,
                     &format!("{bp}.tm.a1.weight"),
                     cfg.a_lora_dim,
                     d,
+                    policy,
                 )?,
-                a2: QuantizedMatrix::load_from_safetensors(
+                a2: QuantizedMatrix::load_from_safetensors_with_policy(
                     &st,
                     &format!("{bp}.tm.a2.weight"),
                     d,
                     cfg.a_lora_dim,
+                    policy,
                 )?,
                 v_res,
-                g1: QuantizedMatrix::load_from_safetensors(
+                g1: QuantizedMatrix::load_from_safetensors_with_policy(
                     &st,
                     &format!("{bp}.tm.g1.weight"),
                     cfg.gate_lora_dim,
                     d,
+                    policy,
                 )?,
-                g2: QuantizedMatrix::load_from_safetensors(
+                g2: QuantizedMatrix::load_from_safetensors_with_policy(
                     &st,
                     &format!("{bp}.tm.g2.weight"),
                     d,
                     cfg.gate_lora_dim,
+                    policy,
                 )?,
                 k_k: read_f32_boxed(&st, &format!("{bp}.tm.k_k"), &[d])?,
                 k_a: read_f32_boxed(&st, &format!("{bp}.tm.k_a"), &[d])?,
@@ -1186,7 +1243,7 @@ impl Rwkv7Llm {
 
             let ln2 = read_ln(&st, &format!("{bp}.ln2"), d)?;
             let ffn_backend = if cfg.moe_num_experts > 0 {
-                ChannelMixingFfn::SparseMoe(SparseMoeFfn::load_from_safetensors(
+                ChannelMixingFfn::SparseMoe(SparseMoeFfn::load_from_safetensors_with_policy(
                     &st,
                     &format!("{bp}.cm"),
                     d,
@@ -1194,14 +1251,16 @@ impl Rwkv7Llm {
                     cfg.moe_num_experts,
                     cfg.moe_top_k,
                     cfg.moe_neuron_top_k,
+                    policy,
                 )?)
             } else {
                 ChannelMixingFfn::Dense {
-                    key: QuantizedMatrix::load_from_safetensors(
+                    key: QuantizedMatrix::load_from_safetensors_with_policy(
                         &st,
                         &format!("{bp}.cm.key.weight"),
                         ffn,
                         d,
+                        policy,
                     )?,
                     value: SparseColQuantizedMatrix::load_from_safetensors(
                         &st,
@@ -1220,7 +1279,8 @@ impl Rwkv7Llm {
         }
 
         let ln_out = read_ln(&st, "ln_out", d)?;
-        let head = QuantizedMatrix::load_from_safetensors(&st, "head.weight", v, d)?;
+        let head =
+            QuantizedMatrix::load_from_safetensors_with_policy(&st, "head.weight", v, d, policy)?;
         let isa_head = if cfg.isa_ptr_dim > 0 {
             Some(IsaHeadWeights::load(
                 &st,
@@ -1251,6 +1311,7 @@ impl Rwkv7Llm {
             d_model = model.cfg.d_model,
             n_layers = model.cfg.n_layers,
             isa_head = model.isa_head.is_some(),
+            quant_policy = %policy,
             q4_backend = crate::quant::active_q4_backend(),
             total_mib = (model.total_weight_bytes() as f64) / (1024.0 * 1024.0),
             "native rwkv-7 goose model loaded"
@@ -3424,6 +3485,154 @@ mod tests {
                 assert!((g - e).abs() < 1e-4, "layer {l} prev_x_cm[{i}]: {g} vs {e}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn load_resolved_respects_explicit_quant_policy() -> Result<(), Box<dyn std::error::Error>> {
+        use ns_core::models::{ModelChatDefaults, ModelInfo};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ns_llm_resolved_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+
+        // Reaproveita um modelo mínimo serializado em disco
+        let base = build_test_rwkv7_model(0, false)?;
+        let cfg = base.config().clone();
+        let vocab_bin = build_minimal_vocab_bin(cfg.vocab_size);
+
+        // Cria tensores mínimos válidos para `load_resolved`
+        let mut bufs: Vec<(String, Vec<usize>, Dtype, Vec<u8>)> = Vec::new();
+        let mut push = |name: &str, shape: Vec<usize>, val: f32| {
+            let count: usize = shape.iter().product();
+            bufs.push((
+                name.to_owned(),
+                shape,
+                Dtype::F32,
+                to_le_bytes(&vec![val; count]),
+            ));
+        };
+        push("emb.weight", vec![cfg.vocab_size, cfg.d_model], 0.1);
+        push("ln_in.weight", vec![cfg.d_model], 1.0);
+        push("ln_in.bias", vec![cfg.d_model], 0.0);
+        for i in 0..cfg.n_layers {
+            let bp = format!("blocks.{i}");
+            push(&format!("{bp}.ln1.weight"), vec![cfg.d_model], 1.0);
+            push(&format!("{bp}.ln1.bias"), vec![cfg.d_model], 0.0);
+            for s in ["x_r", "x_w", "x_k", "x_v", "x_a", "x_g"] {
+                push(&format!("{bp}.tm.{s}"), vec![cfg.d_model], 0.5);
+            }
+            for p in ["receptance", "key", "value", "output"] {
+                push(
+                    &format!("{bp}.tm.{p}.weight"),
+                    vec![cfg.d_model, cfg.d_model],
+                    0.1,
+                );
+            }
+            push(&format!("{bp}.tm.w0"), vec![cfg.d_model], 0.0);
+            push(
+                &format!("{bp}.tm.w1.weight"),
+                vec![cfg.decay_lora_dim, cfg.d_model],
+                0.05,
+            );
+            push(
+                &format!("{bp}.tm.w2.weight"),
+                vec![cfg.d_model, cfg.decay_lora_dim],
+                0.05,
+            );
+            push(&format!("{bp}.tm.a0"), vec![cfg.d_model], 0.0);
+            push(
+                &format!("{bp}.tm.a1.weight"),
+                vec![cfg.a_lora_dim, cfg.d_model],
+                0.05,
+            );
+            push(
+                &format!("{bp}.tm.a2.weight"),
+                vec![cfg.d_model, cfg.a_lora_dim],
+                0.05,
+            );
+            if i > 0 {
+                push(&format!("{bp}.tm.v0"), vec![cfg.d_model], 0.0);
+                push(
+                    &format!("{bp}.tm.v1.weight"),
+                    vec![cfg.v_lora_dim, cfg.d_model],
+                    0.05,
+                );
+                push(
+                    &format!("{bp}.tm.v2.weight"),
+                    vec![cfg.d_model, cfg.v_lora_dim],
+                    0.05,
+                );
+            }
+            push(
+                &format!("{bp}.tm.g1.weight"),
+                vec![cfg.gate_lora_dim, cfg.d_model],
+                0.05,
+            );
+            push(
+                &format!("{bp}.tm.g2.weight"),
+                vec![cfg.d_model, cfg.gate_lora_dim],
+                0.05,
+            );
+            push(&format!("{bp}.tm.k_k"), vec![cfg.d_model], 0.85);
+            push(&format!("{bp}.tm.k_a"), vec![cfg.d_model], 1.0);
+            push(&format!("{bp}.tm.r_k"), vec![cfg.d_model], 0.1);
+            push(&format!("{bp}.tm.ln_x.weight"), vec![cfg.d_model], 1.0);
+            push(&format!("{bp}.tm.ln_x.bias"), vec![cfg.d_model], 0.0);
+            push(&format!("{bp}.ln2.weight"), vec![cfg.d_model], 1.0);
+            push(&format!("{bp}.ln2.bias"), vec![cfg.d_model], 0.0);
+            push(&format!("{bp}.cm.x_k"), vec![cfg.d_model], 0.5);
+            push(
+                &format!("{bp}.cm.key.weight"),
+                vec![cfg.ffn_dim, cfg.d_model],
+                0.1,
+            );
+            push(
+                &format!("{bp}.cm.value.weight"),
+                vec![cfg.d_model, cfg.ffn_dim],
+                0.1,
+            );
+        }
+        push("ln_out.weight", vec![cfg.d_model], 1.0);
+        push("ln_out.bias", vec![cfg.d_model], 0.0);
+        push("head.weight", vec![cfg.vocab_size, cfg.d_model], 0.1);
+
+        let mut views = HashMap::with_capacity(bufs.len());
+        for (name, shape, dtype, bytes) in &bufs {
+            views.insert(
+                name.as_str(),
+                TensorView::new(*dtype, shape.clone(), bytes)?,
+            );
+        }
+        std::fs::write(dir.join("config.json"), serde_json::to_string(&cfg)?)?;
+        std::fs::write(dir.join(&cfg.vocab_file), &vocab_bin)?;
+        std::fs::write(
+            dir.join("model.safetensors"),
+            safetensors::serialize(views, &None)?,
+        )?;
+
+        let info = ModelInfo::inspect(&dir)?;
+        let make_resolved = |quant| ResolvedModel {
+            name: "test".to_owned(),
+            label: "Test".to_owned(),
+            dir: dir.clone(),
+            quant: Some(quant),
+            chat: ModelChatDefaults::default(),
+            info: info.clone(),
+        };
+
+        let w8 = Rwkv7Llm::load_resolved(&make_resolved(QuantChoice::W8))?;
+        let q4 = Rwkv7Llm::load_resolved(&make_resolved(QuantChoice::Q4All))?;
+        assert_eq!(w8.head.format(), QuantFormat::W8);
+        assert_eq!(q4.head.format(), QuantFormat::Q4);
+
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }

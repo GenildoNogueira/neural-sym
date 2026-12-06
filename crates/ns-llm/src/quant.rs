@@ -1,4 +1,5 @@
 use llguidance::toktrie::TokenId;
+use ns_core::models::QuantChoice;
 pub use ns_kernels::{Q4_BLOCK_SIZE, active_q4_backend};
 use ns_kernels::{
     Q4Block, compute_q4_row_range, compute_q4_row_range_x4, dot_q4_row, f16_to_f32, f32_to_f16,
@@ -46,26 +47,30 @@ impl QuantFormat {
         }
     }
 
-    /// Precisão mista por tamanho de matriz:
-    /// - padrão / `q4_large`: Q4 em matrizes `>= 1M` pesos (`cm.key`, `head`, `tm.proj` 1.5B+);
-    ///   Time-Mixing 0.1B e LoRAs pequenos permanecem em W8.
-    /// - `q4`: Q4 em matrizes `>= 512k` pesos.
-    /// - `q4_all`: força Q4 em todas as matrizes.
-    /// - `w8`: força W8 em todas as matrizes.
+    /// Lê a política padrão de `NS_WEIGHT_QUANT` (padrão: `QuantChoice::Q4Large`).
     #[must_use]
-    pub fn from_env_for_shape(out_dim: usize, in_dim: usize) -> Self {
+    pub fn policy_from_env() -> QuantChoice {
+        std::env::var("NS_WEIGHT_QUANT")
+            .ok()
+            .and_then(|val| val.parse().ok())
+            .unwrap_or(QuantChoice::Q4Large)
+    }
+
+    /// Converte a política do modelo (`QuantChoice`) no formato físico da matriz (`W8` ou `Q4`).
+    #[must_use]
+    pub const fn for_policy_and_shape(policy: QuantChoice, out_dim: usize, in_dim: usize) -> Self {
         let elements = out_dim.saturating_mul(in_dim);
-        match std::env::var("NS_WEIGHT_QUANT") {
-            Ok(val) if val.eq_ignore_ascii_case("w8") => Self::W8,
-            Ok(val) if val.eq_ignore_ascii_case("q4_all") => Self::Q4,
-            Ok(val) if val.eq_ignore_ascii_case("q4") => {
+        match policy {
+            QuantChoice::W8 => Self::W8,
+            QuantChoice::Q4All => Self::Q4,
+            QuantChoice::Q4 => {
                 if elements >= Q4_MIXED_MIN_ELEMENTS {
                     Self::Q4
                 } else {
                     Self::W8
                 }
             }
-            _ => {
+            QuantChoice::Q4Large => {
                 if elements >= Q4_LARGE_MIN_ELEMENTS {
                     Self::Q4
                 } else {
@@ -73,6 +78,12 @@ impl QuantFormat {
                 }
             }
         }
+    }
+
+    /// Precisão mista por tamanho de matriz usando `NS_WEIGHT_QUANT`.
+    #[must_use]
+    pub fn from_env_for_shape(out_dim: usize, in_dim: usize) -> Self {
+        Self::for_policy_and_shape(Self::policy_from_env(), out_dim, in_dim)
     }
 }
 
@@ -97,8 +108,7 @@ pub struct QuantizedMatrix {
 }
 
 impl QuantizedMatrix {
-    /// Carrega uma matriz do `.safetensors` usando o formato configurado em `NS_WEIGHT_QUANT`
-    /// (`W8` por padrão; `Q4` quando `NS_WEIGHT_QUANT=q4`).
+    /// Carrega uma matriz do `.safetensors` usando a política configurada em `NS_WEIGHT_QUANT`.
     ///
     /// # Errors
     ///
@@ -110,7 +120,29 @@ impl QuantizedMatrix {
         out_dim: usize,
         in_dim: usize,
     ) -> Result<Self, LlmError> {
-        let format = QuantFormat::from_env_for_shape(out_dim, in_dim);
+        Self::load_from_safetensors_with_policy(
+            st,
+            name,
+            out_dim,
+            in_dim,
+            QuantFormat::policy_from_env(),
+        )
+    }
+
+    /// Carrega uma matriz do `.safetensors` aplicando explicitamente a política `QuantChoice`.
+    ///
+    /// # Errors
+    ///
+    /// Retorna [`LlmError::ModelLoad`] se o tensor estiver ausente, com shape/dtype inválido
+    /// ou exceder [`MAX_QUANT_IN_DIM`].
+    pub fn load_from_safetensors_with_policy(
+        st: &SafeTensors<'_>,
+        name: &str,
+        out_dim: usize,
+        in_dim: usize,
+        policy: QuantChoice,
+    ) -> Result<Self, LlmError> {
+        let format = QuantFormat::for_policy_and_shape(policy, out_dim, in_dim);
         Self::load_from_safetensors_with_format(st, name, out_dim, in_dim, format)
     }
 

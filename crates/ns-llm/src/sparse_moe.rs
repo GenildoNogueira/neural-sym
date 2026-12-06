@@ -1,7 +1,8 @@
+use ns_core::models::QuantChoice;
 use safetensors::SafeTensors;
 
 use crate::error::LlmError;
-use crate::quant::QuantizedMatrix;
+use crate::quant::{QuantFormat, QuantizedMatrix};
 use crate::rwkv7::SparseColQuantizedMatrix;
 
 /// Estatísticas exatas de tráfego físico de memória em 1 passo de [`SparseMoeFfn`].
@@ -84,7 +85,8 @@ impl SparseExpert {
         Ok(Self { key, value })
     }
 
-    /// Carrega `<prefix>.key.weight` e `<prefix>.value.weight` de um `.safetensors`.
+    /// Carrega `<prefix>.key.weight` e `<prefix>.value.weight` de um `.safetensors`
+    /// usando a política configurada em `NS_WEIGHT_QUANT`.
     ///
     /// # Errors
     ///
@@ -95,11 +97,33 @@ impl SparseExpert {
         d_model: usize,
         expert_ffn_dim: usize,
     ) -> Result<Self, LlmError> {
-        let key = QuantizedMatrix::load_from_safetensors(
+        Self::load_from_safetensors_with_policy(
+            st,
+            prefix,
+            d_model,
+            expert_ffn_dim,
+            QuantFormat::policy_from_env(),
+        )
+    }
+
+    /// Carrega `<prefix>.key.weight` e `<prefix>.value.weight` aplicando explicitamente `policy`.
+    ///
+    /// # Errors
+    ///
+    /// Retorna [`LlmError::ModelLoad`] se algum tensor estiver ausente ou com shape inválido.
+    pub fn load_from_safetensors_with_policy(
+        st: &SafeTensors<'_>,
+        prefix: &str,
+        d_model: usize,
+        expert_ffn_dim: usize,
+        policy: QuantChoice,
+    ) -> Result<Self, LlmError> {
+        let key = QuantizedMatrix::load_from_safetensors_with_policy(
             st,
             &format!("{prefix}.key.weight"),
             expert_ffn_dim,
             d_model,
+            policy,
         )?;
         let value = SparseColQuantizedMatrix::load_from_safetensors(
             st,
@@ -185,8 +209,8 @@ impl SparseMoeFfn {
         })
     }
 
-    /// Carrega roteador e todos os especialistas (`<prefix>.router.weight`,
-    /// `<prefix>.experts.{e}.key.weight`, `<prefix>.experts.{e}.value.weight`) de um `.safetensors`.
+    /// Carrega roteador e todos os especialistas de um `.safetensors`
+    /// usando a política configurada em `NS_WEIGHT_QUANT`.
     ///
     /// # Errors
     ///
@@ -200,20 +224,50 @@ impl SparseMoeFfn {
         top_k: usize,
         neuron_top_k: usize,
     ) -> Result<Self, LlmError> {
-        let router = QuantizedMatrix::load_from_safetensors(
+        Self::load_from_safetensors_with_policy(
+            st,
+            prefix,
+            d_model,
+            expert_ffn_dim,
+            num_experts,
+            top_k,
+            neuron_top_k,
+            QuantFormat::policy_from_env(),
+        )
+    }
+
+    /// Carrega roteador e todos os especialistas aplicando explicitamente `policy`.
+    ///
+    /// # Errors
+    ///
+    /// Retorna [`LlmError`] se tensores estiverem ausentes ou se a configuração for inválida.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_from_safetensors_with_policy(
+        st: &SafeTensors<'_>,
+        prefix: &str,
+        d_model: usize,
+        expert_ffn_dim: usize,
+        num_experts: usize,
+        top_k: usize,
+        neuron_top_k: usize,
+        policy: QuantChoice,
+    ) -> Result<Self, LlmError> {
+        let router = QuantizedMatrix::load_from_safetensors_with_policy(
             st,
             &format!("{prefix}.router.weight"),
             num_experts,
             d_model,
+            policy,
         )?;
         let mut experts = Vec::with_capacity(num_experts);
         for e in 0..num_experts {
             let exp_prefix = format!("{prefix}.experts.{e}");
-            experts.push(SparseExpert::load_from_safetensors(
+            experts.push(SparseExpert::load_from_safetensors_with_policy(
                 st,
                 &exp_prefix,
                 d_model,
                 expert_ffn_dim,
+                policy,
             )?);
         }
         Self::new(
