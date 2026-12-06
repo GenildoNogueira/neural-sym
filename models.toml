@@ -1,0 +1,52 @@
+# Manifesto de modelos do NeuroSym (usado pelo ns-cli e pela futura UI GPUI)
+#
+# Ordem de busca automática:
+# 1. --models-file <caminho>
+# 2. $NS_MODELS_FILE
+# 3. ./models.toml
+# 4. ./artifacts/models.toml
+# 5. ~/.config/neuralsym/models.toml
+
+default = "0.1b-isa"
+
+[models."0.1b-isa"]
+label = "RWKV-7 0.1B (Agente ISA)"
+description = "Ultraleve (~151 MiB), otimizado para `ask` com ponteiros ISA e citações verificadas"
+dir = "artifacts/rwkv7_g1_01b_isa"
+quant = "q4_large"
+no_think = true
+temperature = 0.0
+max_tokens = 256
+
+[models."0.1b-chat"]
+label = "RWKV-7 0.1B (Chat + Raciocínio)"
+description = "Checkpoint base G1 para conversa contínua O(1) com bloco <think>"
+dir = "artifacts/rwkv7_g1_01b_base"
+quant = "q4_large"
+temperature = 0.7
+top_p = 0.85
+presence_penalty = 0.2
+max_tokens = 1024
+no_think = false
+
+[models."0.1b-chat-fast"]
+label = "RWKV-7 0.1B (Chat Rápido)"
+description = "Mesmo checkpoint base, mas pulando o bloco <think> para respostas diretas"
+dir = "artifacts/rwkv7_g1_01b_base"
+quant = "q4_large"
+temperature = 0.6
+top_p = 0.85
+presence_penalty = 0.2
+max_tokens = 512
+no_think = true
+
+# Exemplo comentado para quando adicionar um checkpoint maior ou MoE:
+[models."1.5b-moe"]
+label = "RWKV-7 1.5B MoE"
+description = "Maior capacidade de raciocínio mantendo baixa leitura de RAM por token"
+dir = "artifacts/rwkv7_g1_1.5b_moe"
+quant = "q4"
+temperature = 0.7
+top_p = 0.9
+max_tokens = 2048
+no_think = false
