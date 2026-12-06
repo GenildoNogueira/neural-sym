@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args as ClapArgs, Parser, Subcommand};
+use ns_core::models::{ModelRegistry, ResolvedModel};
 use ns_core::prelude::*;
 use ns_engine::{Orchestrator, VerifiedOutcome};
 use ns_llm::{MockLlm, action_schema_json};
@@ -16,6 +17,7 @@ use ns_verifier::DefaultSymbolicVerifier;
 
 use crate::backend::{LlmBackend, MemoryBackend};
 use crate::config::{AppConfig, StorageBackend};
+use crate::models::{ModelArgs, list_json, render_list};
 
 #[derive(Parser, Debug, Clone)]
 #[command(
@@ -71,6 +73,8 @@ pub enum Commands {
     Ask(AskArgs),
     /// Inicia conversa interativa continua mantendo o estado recorrente O(1) do RWKV-7 vivo em RAM
     Chat(ChatArgs),
+    /// Lista e inspeciona os modelos registrados (models.toml ou autodescoberta)
+    Models(ModelsCommand),
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -137,36 +141,24 @@ pub struct AskArgs {
     #[arg(short, long)]
     pub prompt: String,
 
-    /// Diretorio do modelo RWKV-7 ISA (config.json + vocab.bin + model.safetensors)
-    #[arg(
-        long,
-        conflicts_with_all = ["actions_file", "actions_json"],
-        required_unless_present_any = ["actions_file", "actions_json"]
-    )]
-    pub rwkv_dir: Option<PathBuf>,
+    /// Selecao de modelo RWKV-7 (--model, --rwkv-dir, --quant, --models-file ou default do models.toml)
+    #[command(flatten)]
+    pub model: ModelArgs,
 
     /// Quantidade de fatos candidatos pre-injetados antes do passo 0 (0 = desativado; Peca D)
     #[arg(long, default_value_t = 0)]
     pub shortlist_k: u8,
 
-    /// Limite de tokens gerados por acao (usado com --rwkv-dir)
-    #[arg(long, default_value_t = 512)]
-    pub max_tokens: u32,
+    /// Limite de tokens gerados por acao (sobrepoe o models.toml; padrao: 512)
+    #[arg(long)]
+    pub max_tokens: Option<u32>,
 
     /// Arquivo JSON contendo um array de LlmAction para simular o LLM
-    #[arg(
-        long,
-        conflicts_with_all = ["rwkv_dir", "actions_json"],
-        required_unless_present_any = ["rwkv_dir", "actions_json"]
-    )]
+    #[arg(long, conflicts_with_all = ["rwkv_dir", "model", "actions_json"])]
     pub actions_file: Option<PathBuf>,
 
     /// Array JSON inline de LlmAction para testes rapidos sem arquivo
-    #[arg(
-        long,
-        conflicts_with_all = ["rwkv_dir", "actions_file"],
-        required_unless_present_any = ["rwkv_dir", "actions_file"]
-    )]
+    #[arg(long, conflicts_with_all = ["rwkv_dir", "model", "actions_file"])]
     pub actions_json: Option<String>,
 
     /// Limite maximo de passos do loop Generate -> Verify -> Repair
@@ -188,37 +180,61 @@ pub struct AskArgs {
 
 #[derive(ClapArgs, Debug, Clone)]
 pub struct ChatArgs {
-    /// Diretorio do modelo RWKV-7 (config.json + vocab.bin + model.safetensors)
-    #[arg(long)]
-    pub rwkv_dir: PathBuf,
+    /// Selecao de modelo RWKV-7 (--model, --rwkv-dir, --quant, --models-file ou default do models.toml)
+    #[command(flatten)]
+    pub model: ModelArgs,
 
     /// Instrucao inicial opcional absorvida uma unica vez no estado recorrente
     #[arg(long)]
     pub system: Option<String>,
 
-    /// Temperatura de amostragem (0.0 = greedy deterministico; padrao: 0.7)
-    #[arg(long, default_value_t = 0.7)]
-    pub temperature: f32,
+    /// Temperatura de amostragem (0.0 = greedy; sobrepoe o models.toml; padrao: 0.7)
+    #[arg(long)]
+    pub temperature: Option<f32>,
 
-    /// Nucleus sampling top-p (0.05..=1.0; padrao: 0.85)
-    #[arg(long, default_value_t = 0.85)]
-    pub top_p: f32,
+    /// Nucleus sampling top-p (0.05..=1.0; sobrepoe o models.toml; padrao: 0.85)
+    #[arg(long)]
+    pub top_p: Option<f32>,
 
-    /// Penalidade de presenca para evitar repeticoes (padrao: 0.3)
-    #[arg(long, default_value_t = 0.3)]
-    pub presence_penalty: f32,
+    /// Penalidade de presenca para evitar repeticoes (sobrepoe o models.toml; padrao: 0.3)
+    #[arg(long)]
+    pub presence_penalty: Option<f32>,
 
-    /// Limite maximo de tokens gerados por turno
-    #[arg(long, default_value_t = 256)]
-    pub max_tokens: u32,
+    /// Limite maximo de tokens gerados por turno (sobrepoe o models.toml; padrao: 256)
+    #[arg(long)]
+    pub max_tokens: Option<u32>,
 
     /// Exibe estatisticas de velocidade, RAM e esparsidade ReLU² ao final de cada turno
     #[arg(long, default_value_t = true)]
     pub stats: bool,
 
     /// Pula o raciocinio do RWKV-7 G1 (fecha um bloco <think></think> vazio apos "Assistant:")
-    #[arg(long, default_value_t = false)]
+    #[arg(long, default_value_t = false, conflicts_with = "think")]
     pub no_think: bool,
+
+    /// Forca o bloco <think> ligado mesmo se o models.toml definir `no_think = true`
+    #[arg(long, default_value_t = false, conflicts_with = "no_think")]
+    pub think: bool,
+}
+
+#[derive(ClapArgs, Debug, Clone)]
+pub struct ModelsCommand {
+    /// Manifesto de modelos (padrao: $NS_MODELS_FILE, ./models.toml, artifacts/models.toml ou ~/.config/neuralsym/models.toml)
+    #[arg(long, global = true)]
+    pub models_file: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub action: ModelsAction,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum ModelsAction {
+    /// Lista os modelos visiveis com dimensoes, tamanho em disco e estado O(1)
+    List {
+        /// Emite a lista em JSON estruturado (consumo por scripts/GUI)
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Executa o comando CLI escrevendo em `stdout`.
@@ -251,7 +267,21 @@ pub async fn run_with_writer<W: Write>(cli: Cli, out: &mut W) -> Result<()> {
             let mut reader = stdin.lock();
             run_chat_with_io(&args, &mut reader, out)
         }
+        Commands::Models(cmd) => handle_models(&cmd, out),
     }
+}
+
+fn handle_models<W: Write>(cmd: &ModelsCommand, out: &mut W) -> Result<()> {
+    let registry = ModelRegistry::load(cmd.models_file.as_deref())?;
+    match cmd.action {
+        ModelsAction::List { json: true } => {
+            writeln!(out, "{}", list_json(&registry)?).context("failed to write models json")?;
+        }
+        ModelsAction::List { json: false } => {
+            write!(out, "{}", render_list(&registry)).context("failed to write models list")?;
+        }
+    }
+    Ok(())
 }
 
 async fn handle_fact<W: Write>(cfg: &AppConfig, action: FactCommand, out: &mut W) -> Result<()> {
@@ -501,22 +531,35 @@ async fn handle_ask<W: Write>(cfg: &AppConfig, args: &AskArgs, out: &mut W) -> R
 }
 
 fn build_llm_backend(args: &AskArgs) -> Result<LlmBackend> {
-    if let Some(rwkv_dir) = &args.rwkv_dir {
-        return build_rwkv_backend(rwkv_dir, args);
+    if args.actions_file.is_some() || args.actions_json.is_some() {
+        let actions = load_actions(args)?;
+        return Ok(LlmBackend::Mock(MockLlm::from_actions(actions)));
     }
 
-    let actions = load_actions(args)?;
-    Ok(LlmBackend::Mock(MockLlm::from_actions(actions)))
+    let resolved = args.model.resolve()?;
+    build_rwkv_backend(&resolved, args)
 }
 
 #[cfg(feature = "custom-rwkv")]
-fn build_rwkv_backend(rwkv_dir: &Path, args: &AskArgs) -> Result<LlmBackend> {
-    let max_new_tokens = usize::try_from(args.max_tokens).unwrap_or(256);
-    let llm = ns_llm::Rwkv7Llm::load_dir(rwkv_dir)
+fn build_rwkv_backend(resolved: &ResolvedModel, args: &AskArgs) -> Result<LlmBackend> {
+    if !resolved.info.supports_agent() {
+        bail!(
+            "modelo '{}' ('{}') não possui cabeças ISA (isa_ptr_dim == 0); \
+             use um modelo no modo 'isa' para `ask` ou use o subcomando `chat`",
+            resolved.name,
+            resolved.dir.display()
+        );
+    }
+
+    let max_new_tokens =
+        usize::try_from(args.max_tokens.or(resolved.chat.max_tokens).unwrap_or(512)).unwrap_or(256);
+
+    let llm = ns_llm::Rwkv7Llm::load_resolved(resolved)
         .with_context(|| {
             format!(
-                "failed to load native rwkv-7 model from '{}'",
-                rwkv_dir.display()
+                "failed to load native rwkv-7 model '{}' from '{}'",
+                resolved.name,
+                resolved.dir.display()
             )
         })?
         .with_max_new_tokens(max_new_tokens);
@@ -524,10 +567,11 @@ fn build_rwkv_backend(rwkv_dir: &Path, args: &AskArgs) -> Result<LlmBackend> {
 }
 
 #[cfg(not(feature = "custom-rwkv"))]
-fn build_rwkv_backend(rwkv_dir: &Path, _args: &AskArgs) -> Result<LlmBackend> {
+fn build_rwkv_backend(resolved: &ResolvedModel, _args: &AskArgs) -> Result<LlmBackend> {
     bail!(
-        "cannot load '{}': ns-cli was compiled without the 'custom-rwkv' feature. Rebuild with '--features custom-rwkv'",
-        rwkv_dir.display()
+        "cannot load '{}' ('{}'): ns-cli was compiled without the 'custom-rwkv' feature. Rebuild with '--features custom-rwkv'",
+        resolved.name,
+        resolved.dir.display()
     );
 }
 
@@ -536,7 +580,7 @@ fn load_actions(args: &AskArgs) -> Result<Vec<LlmAction>> {
         (Some(path), None) => std::fs::read_to_string(path)
             .with_context(|| format!("failed to read actions file '{}'", path.display()))?,
         (None, Some(inline)) => inline.clone(),
-        _ => bail!("provide --rwkv-dir, --actions-file, or --actions-json"),
+        _ => bail!("provide --model, --rwkv-dir, --actions-file, or --actions-json"),
     };
 
     let actions: Vec<LlmAction> = serde_json::from_str(&raw_json)
@@ -615,35 +659,58 @@ fn render_verified_outcome<W: Write>(
 ///
 /// # Errors
 ///
-/// Retorna erro se o carregamento do RWKV-7, a inicialização do estado ou a escrita falharem.
+/// Retorna erro se a resolução/carregamento do RWKV-7, a inicialização do estado ou a escrita falharem.
 #[cfg(feature = "custom-rwkv")]
 pub fn run_chat_with_io<R: BufRead, W: Write>(
     args: &ChatArgs,
     reader: &mut R,
     out: &mut W,
 ) -> Result<()> {
-    let model = ns_llm::Rwkv7Llm::load_dir(&args.rwkv_dir).with_context(|| {
+    let resolved = args.model.resolve()?;
+    let model = ns_llm::Rwkv7Llm::load_resolved(&resolved).with_context(|| {
         format!(
-            "failed to load native rwkv-7 model from '{}'",
-            args.rwkv_dir.display()
+            "failed to load native rwkv-7 model '{}' from '{}'",
+            resolved.name,
+            resolved.dir.display()
         )
     })?;
     let mut session = model
         .start_chat(args.system.as_deref())
         .context("failed to initialize rwkv-7 chat state")?;
-    session.set_no_think(args.no_think);
+
+    let no_think = if args.no_think {
+        true
+    } else if args.think {
+        false
+    } else {
+        resolved.chat.no_think.unwrap_or(false)
+    };
+    session.set_no_think(no_think);
 
     let sampling = ns_llm::ChatSamplingConfig {
-        temperature: args.temperature,
-        top_p: args.top_p,
-        presence_penalty: args.presence_penalty,
-        max_new_tokens: usize::try_from(args.max_tokens).unwrap_or(256).max(1),
+        temperature: args
+            .temperature
+            .or(resolved.chat.temperature)
+            .unwrap_or(0.7),
+        top_p: args.top_p.or(resolved.chat.top_p).unwrap_or(0.85),
+        presence_penalty: args
+            .presence_penalty
+            .or(resolved.chat.presence_penalty)
+            .unwrap_or(0.3),
+        max_new_tokens: usize::try_from(
+            args.max_tokens.or(resolved.chat.max_tokens).unwrap_or(256),
+        )
+        .unwrap_or(256)
+        .max(1),
     };
 
     writeln!(
         out,
-        "NeuroSym Chat | RWKV-7 Goose (estado matricial O(1)) | Estado fixo: {:.1} KiB",
-        (session.state_bytes() as f64) / 1024.0
+        "NeuroSym Chat | {} ({}) | Estado fixo O(1): {:.1} KiB | think: {}",
+        resolved.label,
+        resolved.name,
+        (session.state_bytes() as f64) / 1024.0,
+        if no_think { "off" } else { "on" }
     )
     .context("failed to write chat banner")?;
     writeln!(
@@ -732,8 +799,10 @@ pub fn run_chat_with_io<R: BufRead, W: Write>(
     _reader: &mut R,
     _out: &mut W,
 ) -> Result<()> {
+    let resolved = args.model.resolve()?;
     bail!(
-        "cannot start chat with '{}': ns-cli was compiled without the 'custom-rwkv' feature. Rebuild with '--features custom-rwkv'",
-        args.rwkv_dir.display()
+        "cannot start chat with '{}' ('{}'): ns-cli was compiled without the 'custom-rwkv' feature. Rebuild with '--features custom-rwkv'",
+        resolved.name,
+        resolved.dir.display()
     );
 }
