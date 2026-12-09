@@ -1,8 +1,8 @@
 use llguidance::toktrie::TokenId;
 use ns_core::models::QuantChoice;
-pub use ns_kernels::{Q4_BLOCK_SIZE, active_q4_backend};
-use ns_kernels::{
-    Q4Block, compute_q4_row_range, compute_q4_row_range_x4, dot_q4_row, f16_to_f32, f32_to_f16,
+pub use ns_kernels::{
+    Q4_BLOCK_SIZE, Q4Block, active_q4_backend, compute_q4_row_range, compute_q4_row_range_x4,
+    compute_w8_row_range, compute_w8_row_range_x4, dot_i8, dot_q4_row, f16_to_f32, f32_to_f16,
 };
 use rayon::prelude::*;
 use safetensors::{Dtype, SafeTensors};
@@ -380,7 +380,7 @@ impl QuantizedMatrix {
         }
     }
 
-    /// Calcula `out = W * x` sem alocar no heap (para `in_dim <= 8192`), reutilizando `q_input_scratch`.
+    /// Calcula `out = W * x` sem alocar no heap (para `in_dim <= 16384`), reutilizando `q_input_scratch`.
     pub fn matvec_into(&self, x: &[f32], q_input_scratch: &mut [i8], out: &mut [f32]) {
         debug_assert_eq!(x.len(), self.in_dim);
         debug_assert_eq!(out.len(), self.out_dim);
@@ -402,20 +402,13 @@ impl QuantizedMatrix {
                     out.par_chunks_mut(PARALLEL_ROW_CHUNK).enumerate().for_each(
                         |(chunk_idx, chunk)| {
                             let row0 = chunk_idx * PARALLEL_ROW_CHUNK;
-                            for (i, dst) in chunk.iter_mut().enumerate() {
-                                let row = row0 + i;
-                                let start = row * in_dim;
-                                let acc = dot_i8_unrolled(&data[start..start + in_dim], qx_ref);
-                                *dst = (acc as f32) * (scales[row] * scale_x);
-                            }
+                            compute_w8_row_range(
+                                data, scales, in_dim, row0, chunk, qx_ref, scale_x,
+                            );
                         },
                     );
                 } else {
-                    for (row, dst) in out.iter_mut().enumerate() {
-                        let start = row * in_dim;
-                        let acc = dot_i8_unrolled(&data[start..start + in_dim], qx_ref);
-                        *dst = (acc as f32) * (scales[row] * scale_x);
-                    }
+                    compute_w8_row_range(data, scales, in_dim, 0, out, qx_ref, scale_x);
                 }
             }
             QuantizedStorage::Q4 {
@@ -499,26 +492,26 @@ impl QuantizedMatrix {
                         .enumerate()
                         .for_each(|(chunk_idx, (c0, c1, c2, c3))| {
                             let row0 = chunk_idx * PARALLEL_ROW_CHUNK;
-                            for i in 0..c0.len() {
-                                let row = row0 + i;
-                                let w_row = &data[row * in_dim..(row + 1) * in_dim];
-                                let sw = scales[row];
-                                // Cada linha fica quente em L1 durante os 4 dots (1 única leitura de RAM).
-                                c0[i] = (dot_i8_unrolled(w_row, qx0) as f32) * (sw * s0);
-                                c1[i] = (dot_i8_unrolled(w_row, qx1) as f32) * (sw * s1);
-                                c2[i] = (dot_i8_unrolled(w_row, qx2) as f32) * (sw * s2);
-                                c3[i] = (dot_i8_unrolled(w_row, qx3) as f32) * (sw * s3);
-                            }
+                            compute_w8_row_range_x4(
+                                data,
+                                scales,
+                                in_dim,
+                                row0,
+                                [c0, c1, c2, c3],
+                                [qx0, qx1, qx2, qx3],
+                                [s0, s1, s2, s3],
+                            );
                         });
                 } else {
-                    for row in 0..self.out_dim {
-                        let w_row = &data[row * in_dim..(row + 1) * in_dim];
-                        let sw = scales[row];
-                        out0[row] = (dot_i8_unrolled(w_row, qx0) as f32) * (sw * s0);
-                        out1[row] = (dot_i8_unrolled(w_row, qx1) as f32) * (sw * s1);
-                        out2[row] = (dot_i8_unrolled(w_row, qx2) as f32) * (sw * s2);
-                        out3[row] = (dot_i8_unrolled(w_row, qx3) as f32) * (sw * s3);
-                    }
+                    compute_w8_row_range_x4(
+                        data,
+                        scales,
+                        in_dim,
+                        0,
+                        [out0, out1, out2, out3],
+                        [qx0, qx1, qx2, qx3],
+                        [s0, s1, s2, s3],
+                    );
                 }
             }
             QuantizedStorage::Q4 {
@@ -628,12 +621,7 @@ impl QuantizedMatrix {
                 let run_chunk =
                     |(chunk_idx, (chunk, partial)): (usize, (&mut [f32], &mut Box<[f32]>))| {
                         let row0 = chunk_idx * chunk_rows;
-                        for (i, dst) in chunk.iter_mut().enumerate() {
-                            let row = row0 + i;
-                            let start = row * in_dim;
-                            let acc = dot_i8_unrolled(&data[start..start + in_dim], qx_ref);
-                            *dst = (acc as f32) * (scales[row] * scale_x);
-                        }
+                        compute_w8_row_range(data, scales, in_dim, row0, chunk, qx_ref, scale_x);
                         on_chunk(row0, chunk, partial);
                     };
 
@@ -748,22 +736,16 @@ impl QuantizedMatrix {
                                  c3: &mut [f32],
                                  partial: &mut [Box<[f32]>; 4]| {
                     let row0 = chunk_idx * chunk_rows;
-                    for (i, (((d0, d1), d2), d3)) in c0
-                        .iter_mut()
-                        .zip(c1.iter_mut())
-                        .zip(c2.iter_mut())
-                        .zip(c3.iter_mut())
-                        .enumerate()
-                    {
-                        let row = row0 + i;
-                        let w_row = &data[row * in_dim..(row + 1) * in_dim];
-                        let sw = scales[row];
-                        *d0 = (dot_i8_unrolled(w_row, qx0) as f32) * (sw * s0);
-                        *d1 = (dot_i8_unrolled(w_row, qx1) as f32) * (sw * s1);
-                        *d2 = (dot_i8_unrolled(w_row, qx2) as f32) * (sw * s2);
-                        *d3 = (dot_i8_unrolled(w_row, qx3) as f32) * (sw * s3);
-                    }
-                    on_chunk(row0, [c0, c1, c2, c3], partial);
+                    compute_w8_row_range_x4(
+                        data,
+                        scales,
+                        in_dim,
+                        row0,
+                        [&mut *c0, &mut *c1, &mut *c2, &mut *c3],
+                        [qx0, qx1, qx2, qx3],
+                        [s0, s1, s2, s3],
+                    );
+                    on_chunk(row0, [&*c0, &*c1, &*c2, &*c3], partial);
                 };
 
                 if use_parallel {
@@ -822,14 +804,14 @@ impl QuantizedMatrix {
                                     blocks,
                                     n_blk,
                                     row0,
-                                    [c0, c1, c2, c3],
+                                    [&mut *c0, &mut *c1, &mut *c2, &mut *c3],
                                     qx_refs,
                                     x_scales,
                                     x_bias,
                                     in_dim,
                                     use_nta,
                                 );
-                                on_chunk(row0, [c0, c1, c2, c3], partial);
+                                on_chunk(row0, [&*c0, &*c1, &*c2, &*c3], partial);
                             };
 
                         if use_parallel {
@@ -897,7 +879,7 @@ impl QuantizedMatrix {
                         .filter(|&&row| row < self.out_dim)
                         .map(|&row| {
                             let start = row * in_dim;
-                            let acc = dot_i8_unrolled(&data[start..start + in_dim], qx_ref);
+                            let acc = dot_i8(&data[start..start + in_dim], qx_ref);
                             let score = (acc as f32) * (scales[row] * scale_x);
                             (row, score)
                         })
@@ -909,7 +891,7 @@ impl QuantizedMatrix {
                             continue;
                         }
                         let start = row * in_dim;
-                        let acc = dot_i8_unrolled(&data[start..start + in_dim], qx_ref);
+                        let acc = dot_i8(&data[start..start + in_dim], qx_ref);
                         let score = (acc as f32) * (scales[row] * scale_x);
                         best_pair = Some(match best_pair {
                             Some(curr) => pick_better(curr, (row, score)),
@@ -1001,7 +983,7 @@ impl QuantizedMatrix {
                         .for_each(|(dst, &row)| {
                             if row < self.out_dim {
                                 let start = row * in_dim;
-                                let acc = dot_i8_unrolled(&data[start..start + in_dim], qx_ref);
+                                let acc = dot_i8(&data[start..start + in_dim], qx_ref);
                                 *dst = (acc as f32) * (scales[row] * scale_x);
                             } else {
                                 *dst = f32::NEG_INFINITY;
@@ -1012,7 +994,7 @@ impl QuantizedMatrix {
                     for &row in rows {
                         if row < self.out_dim {
                             let start = row * in_dim;
-                            let acc = dot_i8_unrolled(&data[start..start + in_dim], qx_ref);
+                            let acc = dot_i8(&data[start..start + in_dim], qx_ref);
                             out_scores.push((acc as f32) * (scales[row] * scale_x));
                         } else {
                             out_scores.push(f32::NEG_INFINITY);
@@ -1107,11 +1089,7 @@ impl QuantizedMatrix {
                     return;
                 }
                 let qx_ref: &[i8] = qx;
-                for (row, dst) in out.iter_mut().enumerate() {
-                    let start = row * in_dim;
-                    let acc = dot_i8_unrolled(&data[start..start + in_dim], qx_ref);
-                    *dst = (acc as f32) * (scales[row] * scale_x);
-                }
+                compute_w8_row_range(data, scales, in_dim, 0, out, qx_ref, scale_x);
             }
             QuantizedStorage::Q4 {
                 blocks,
@@ -1172,14 +1150,15 @@ impl QuantizedMatrix {
                 let qx3: &[i8] = q3;
                 let [out0, out1, out2, out3] = outs;
 
-                for row in 0..self.out_dim {
-                    let w_row = &data[row * in_dim..(row + 1) * in_dim];
-                    let sw = scales[row];
-                    out0[row] = (dot_i8_unrolled(w_row, qx0) as f32) * (sw * s0);
-                    out1[row] = (dot_i8_unrolled(w_row, qx1) as f32) * (sw * s1);
-                    out2[row] = (dot_i8_unrolled(w_row, qx2) as f32) * (sw * s2);
-                    out3[row] = (dot_i8_unrolled(w_row, qx3) as f32) * (sw * s3);
-                }
+                compute_w8_row_range_x4(
+                    data,
+                    scales,
+                    in_dim,
+                    0,
+                    [out0, out1, out2, out3],
+                    [qx0, qx1, qx2, qx3],
+                    [s0, s1, s2, s3],
+                );
             }
             QuantizedStorage::Q4 {
                 blocks,
@@ -1242,12 +1221,7 @@ impl QuantizedMatrix {
                 for (chunk_idx, chunk) in out.chunks_mut(chunk_rows).enumerate() {
                     let row0 = chunk_idx * chunk_rows;
                     scope.spawn(move |_| {
-                        for (i, dst) in chunk.iter_mut().enumerate() {
-                            let row = row0 + i;
-                            let start = row * in_dim;
-                            let acc = dot_i8_unrolled(&data[start..start + in_dim], qx);
-                            *dst = (acc as f32) * (scales[row] * scale_x);
-                        }
+                        compute_w8_row_range(data, scales, in_dim, row0, chunk, qx, scale_x);
                     });
                 }
             }
@@ -1314,21 +1288,15 @@ impl QuantizedMatrix {
                 {
                     let row0 = chunk_idx * chunk_rows;
                     scope.spawn(move |_| {
-                        for (i, (((d0, d1), d2), d3)) in c0
-                            .iter_mut()
-                            .zip(c1.iter_mut())
-                            .zip(c2.iter_mut())
-                            .zip(c3.iter_mut())
-                            .enumerate()
-                        {
-                            let row = row0 + i;
-                            let w_row = &data[row * in_dim..(row + 1) * in_dim];
-                            let sw = scales[row];
-                            *d0 = (dot_i8_unrolled(w_row, qx0) as f32) * (sw * s0);
-                            *d1 = (dot_i8_unrolled(w_row, qx1) as f32) * (sw * s1);
-                            *d2 = (dot_i8_unrolled(w_row, qx2) as f32) * (sw * s2);
-                            *d3 = (dot_i8_unrolled(w_row, qx3) as f32) * (sw * s3);
-                        }
+                        compute_w8_row_range_x4(
+                            data,
+                            scales,
+                            in_dim,
+                            row0,
+                            [c0, c1, c2, c3],
+                            [qx0, qx1, qx2, qx3],
+                            [s0, s1, s2, s3],
+                        );
                     });
                 }
             }
@@ -1607,17 +1575,9 @@ fn quantize_scalar(val: f32, inv_scale: f32) -> i8 {
     q
 }
 
-#[inline]
-fn dot_i8_unrolled(a: &[i8], b: &[i8]) -> i32 {
-    a.iter()
-        .zip(b.iter())
-        .map(|(&x, &y)| i32::from(x) * i32::from(y))
-        .sum()
-}
-
 #[cfg(test)]
 mod tests {
-    use ns_kernels::dot_q4_row_scalar;
+    use ns_kernels::{dot_i8_scalar, dot_q4_row_scalar};
 
     use super::*;
 
@@ -1686,7 +1646,7 @@ mod tests {
         let scale_x = quantize_slice_symmetric(&x, &mut qx);
         for row in 0..out_dim {
             let start = row * in_dim;
-            let acc = dot_i8_unrolled(&data[start..start + in_dim], &qx);
+            let acc = dot_i8_scalar(&data[start..start + in_dim], &qx);
             let expected = (acc as f32) * (scales[row] * scale_x);
             assert_eq!(got[row].to_bits(), expected.to_bits(), "row {row}");
         }
@@ -1707,12 +1667,12 @@ mod tests {
                 .zip(&b)
                 .map(|(&x, &y)| i64::from(x) * i64::from(y))
                 .sum();
-            assert_eq!(i64::from(dot_i8_unrolled(&a, &b)), want, "len {len}");
+            assert_eq!(i64::from(dot_i8(&a, &b)), want, "len {len}");
         }
 
         let worst = vec![-127_i8; MAX_QUANT_IN_DIM];
         assert_eq!(
-            i64::from(dot_i8_unrolled(&worst, &worst)),
+            i64::from(dot_i8(&worst, &worst)),
             127 * 127 * MAX_QUANT_IN_DIM as i64
         );
     }
