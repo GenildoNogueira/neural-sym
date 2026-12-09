@@ -1,6 +1,18 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(clippy::all)]
 
+pub mod w8;
+pub mod wkv7;
+
+pub use w8::{
+    compute_w8_row_range, compute_w8_row_range_x4, dot_i8, dot_i8_scalar, dot_i8_x4,
+    dot_i8_x4_scalar,
+};
+pub use wkv7::{
+    NEG_EXP_NEG_HALF, wkv7_decay_from_logits, wkv7_decay_from_logits_scalar, wkv7_head_step,
+    wkv7_head_step_scalar,
+};
+
 /// Quantidade de pesos por bloco na quantização simétrica 4-bit (`Q4_0`: 18 bytes / 32 pesos = 0,5625 B/peso).
 pub const Q4_BLOCK_SIZE: usize = 32;
 
@@ -278,9 +290,7 @@ pub fn compute_q4_row_range_x4(
     assert!(qx.iter().all(|q| q.len() >= in_dim));
     assert!(x_scales.iter().all(|s| s.len() >= blocks_per_row));
     assert!(x_bias.iter().all(|b| b.len() >= blocks_per_row));
-    assert!(
-        row0.saturating_add(count).saturating_mul(blocks_per_row) <= blocks.len()
-    );
+    assert!(row0.saturating_add(count).saturating_mul(blocks_per_row) <= blocks.len());
 
     #[cfg(target_arch = "x86_64")]
     {
@@ -383,7 +393,7 @@ unsafe fn compute_q4_row_range_x4_avx2(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn hsum256_ps(v: std::arch::x86_64::__m256) -> f32 {
+pub(crate) unsafe fn hsum256_ps(v: std::arch::x86_64::__m256) -> f32 {
     use std::arch::x86_64::{
         _mm_add_ps, _mm_add_ss, _mm_cvtss_f32, _mm_movehdup_ps, _mm_movehl_ps,
         _mm256_castps256_ps128, _mm256_extractf128_ps,
@@ -453,25 +463,41 @@ unsafe fn dot_q4_row_x4_avx2(
             let q0 = _mm256_loadu_si256(p0.add(off).cast::<__m256i>());
             let prod0 =
                 _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(w_u4, q0), ones_16));
-            acc0 = _mm256_fmadd_ps(prod0, _mm256_set1_ps(ws * *x_scales[0].get_unchecked(b)), acc0);
+            acc0 = _mm256_fmadd_ps(
+                prod0,
+                _mm256_set1_ps(ws * *x_scales[0].get_unchecked(b)),
+                acc0,
+            );
             b0 = ws.mul_add(*x_bias[0].get_unchecked(b), b0);
 
             let q1 = _mm256_loadu_si256(p1.add(off).cast::<__m256i>());
             let prod1 =
                 _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(w_u4, q1), ones_16));
-            acc1 = _mm256_fmadd_ps(prod1, _mm256_set1_ps(ws * *x_scales[1].get_unchecked(b)), acc1);
+            acc1 = _mm256_fmadd_ps(
+                prod1,
+                _mm256_set1_ps(ws * *x_scales[1].get_unchecked(b)),
+                acc1,
+            );
             b1 = ws.mul_add(*x_bias[1].get_unchecked(b), b1);
 
             let q2 = _mm256_loadu_si256(p2.add(off).cast::<__m256i>());
             let prod2 =
                 _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(w_u4, q2), ones_16));
-            acc2 = _mm256_fmadd_ps(prod2, _mm256_set1_ps(ws * *x_scales[2].get_unchecked(b)), acc2);
+            acc2 = _mm256_fmadd_ps(
+                prod2,
+                _mm256_set1_ps(ws * *x_scales[2].get_unchecked(b)),
+                acc2,
+            );
             b2 = ws.mul_add(*x_bias[2].get_unchecked(b), b2);
 
             let q3 = _mm256_loadu_si256(p3.add(off).cast::<__m256i>());
             let prod3 =
                 _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(w_u4, q3), ones_16));
-            acc3 = _mm256_fmadd_ps(prod3, _mm256_set1_ps(ws * *x_scales[3].get_unchecked(b)), acc3);
+            acc3 = _mm256_fmadd_ps(
+                prod3,
+                _mm256_set1_ps(ws * *x_scales[3].get_unchecked(b)),
+                acc3,
+            );
             b3 = ws.mul_add(*x_bias[3].get_unchecked(b), b3);
         }
 
@@ -499,28 +525,44 @@ unsafe fn dot_q4_row_x4_avx2(
                 _mm256_maddubs_epi16(w_u4, _mm256_loadu_si256(t0.as_ptr().cast::<__m256i>())),
                 ones_16,
             ));
-            acc0 = _mm256_fmadd_ps(prod0, _mm256_set1_ps(ws * *x_scales[0].get_unchecked(b_tail)), acc0);
+            acc0 = _mm256_fmadd_ps(
+                prod0,
+                _mm256_set1_ps(ws * *x_scales[0].get_unchecked(b_tail)),
+                acc0,
+            );
             b0 = ws.mul_add(*x_bias[0].get_unchecked(b_tail), b0);
 
             let prod1 = _mm256_cvtepi32_ps(_mm256_madd_epi16(
                 _mm256_maddubs_epi16(w_u4, _mm256_loadu_si256(t1.as_ptr().cast::<__m256i>())),
                 ones_16,
             ));
-            acc1 = _mm256_fmadd_ps(prod1, _mm256_set1_ps(ws * *x_scales[1].get_unchecked(b_tail)), acc1);
+            acc1 = _mm256_fmadd_ps(
+                prod1,
+                _mm256_set1_ps(ws * *x_scales[1].get_unchecked(b_tail)),
+                acc1,
+            );
             b1 = ws.mul_add(*x_bias[1].get_unchecked(b_tail), b1);
 
             let prod2 = _mm256_cvtepi32_ps(_mm256_madd_epi16(
                 _mm256_maddubs_epi16(w_u4, _mm256_loadu_si256(t2.as_ptr().cast::<__m256i>())),
                 ones_16,
             ));
-            acc2 = _mm256_fmadd_ps(prod2, _mm256_set1_ps(ws * *x_scales[2].get_unchecked(b_tail)), acc2);
+            acc2 = _mm256_fmadd_ps(
+                prod2,
+                _mm256_set1_ps(ws * *x_scales[2].get_unchecked(b_tail)),
+                acc2,
+            );
             b2 = ws.mul_add(*x_bias[2].get_unchecked(b_tail), b2);
 
             let prod3 = _mm256_cvtepi32_ps(_mm256_madd_epi16(
                 _mm256_maddubs_epi16(w_u4, _mm256_loadu_si256(t3.as_ptr().cast::<__m256i>())),
                 ones_16,
             ));
-            acc3 = _mm256_fmadd_ps(prod3, _mm256_set1_ps(ws * *x_scales[3].get_unchecked(b_tail)), acc3);
+            acc3 = _mm256_fmadd_ps(
+                prod3,
+                _mm256_set1_ps(ws * *x_scales[3].get_unchecked(b_tail)),
+                acc3,
+            );
             b3 = ws.mul_add(*x_bias[3].get_unchecked(b_tail), b3);
         }
 
@@ -675,10 +717,8 @@ pub fn dot_q4_row_x4_scalar(
         for k in 0..4 {
             let combined = w_scale * x_scales[k][b];
             if combined != 0.0 {
-                totals[k] = (accs[k] as f32).mul_add(
-                    combined,
-                    w_scale.mul_add(x_bias[k][b], totals[k]),
-                );
+                totals[k] =
+                    (accs[k] as f32).mul_add(combined, w_scale.mul_add(x_bias[k][b], totals[k]));
             }
         }
     }
@@ -700,7 +740,7 @@ unsafe fn compute_q4_row_range_avx2(
     in_dim: usize,
     use_nta: bool,
 ) {
-    use std::arch::x86_64::{_mm_prefetch, _MM_HINT_NTA};
+    use std::arch::x86_64::{_MM_HINT_NTA, _mm_prefetch};
 
     let count = out_slice.len();
     for (i, dst) in out_slice.iter_mut().enumerate() {
@@ -733,12 +773,12 @@ unsafe fn dot_q4_row_avx2(
     in_dim: usize,
 ) -> f32 {
     use std::arch::x86_64::{
-        __m128i, __m256i, _mm256_add_ps, _mm256_castps256_ps128, _mm256_cvtepi32_ps,
-        _mm256_extractf128_ps, _mm256_fmadd_ps, _mm256_loadu_si256, _mm256_madd_epi16,
-        _mm256_maddubs_epi16, _mm256_set1_epi16, _mm256_set1_ps, _mm256_set_m128i,
-        _mm256_setzero_ps, _mm_add_ps, _mm_add_ss, _mm_and_si128, _mm_cvtph_ps, _mm_cvtsi32_si128,
+        __m128i, __m256i, _mm_add_ps, _mm_add_ss, _mm_and_si128, _mm_cvtph_ps, _mm_cvtsi32_si128,
         _mm_cvtss_f32, _mm_loadu_si128, _mm_movehdup_ps, _mm_movehl_ps, _mm_set1_epi8,
-        _mm_srli_epi16,
+        _mm_srli_epi16, _mm256_add_ps, _mm256_castps256_ps128, _mm256_cvtepi32_ps,
+        _mm256_extractf128_ps, _mm256_fmadd_ps, _mm256_loadu_si256, _mm256_madd_epi16,
+        _mm256_maddubs_epi16, _mm256_set_m128i, _mm256_set1_epi16, _mm256_set1_ps,
+        _mm256_setzero_ps,
     };
 
     let full_blocks = in_dim / Q4_BLOCK_SIZE;
@@ -1077,9 +1117,24 @@ mod tests {
                 })
                 .collect();
 
-            let qx = [&qx_vecs[0][..], &qx_vecs[1][..], &qx_vecs[2][..], &qx_vecs[3][..]];
-            let xs = [&xs_vecs[0][..], &xs_vecs[1][..], &xs_vecs[2][..], &xs_vecs[3][..]];
-            let xb = [&xb_vecs[0][..], &xb_vecs[1][..], &xb_vecs[2][..], &xb_vecs[3][..]];
+            let qx = [
+                &qx_vecs[0][..],
+                &qx_vecs[1][..],
+                &qx_vecs[2][..],
+                &qx_vecs[3][..],
+            ];
+            let xs = [
+                &xs_vecs[0][..],
+                &xs_vecs[1][..],
+                &xs_vecs[2][..],
+                &xs_vecs[3][..],
+            ];
+            let xb = [
+                &xb_vecs[0][..],
+                &xb_vecs[1][..],
+                &xb_vecs[2][..],
+                &xb_vecs[3][..],
+            ];
 
             let mut o0 = vec![0.0_f32; rows];
             let mut o1 = vec![0.0_f32; rows];
