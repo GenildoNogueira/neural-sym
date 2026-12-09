@@ -961,6 +961,9 @@ fn print_report(r: &ModelBenchReport, cfg: &Rwkv7Config) {
     println!(
         "================================================================================================="
     );
+
+    // Imprime o breakdown interno do forward_hidden (no-op sem `--features profile-stages`)
+    ns_llm::rwkv7::print_stage_profile();
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
