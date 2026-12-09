@@ -99,6 +99,31 @@ enum QuantizedStorage {
     },
 }
 
+/// Vetor de entrada já quantizado (W8 ou blocos Q8 para Q4), permitindo fatiar
+/// uma [`QuantizedMatrix`] dentro de um `rayon::scope` externo com zero alocação.
+#[derive(Debug, Clone)]
+pub struct PreparedInput {
+    q_data: Box<[i8]>,
+    w8_scale: f32,
+    q4_scales: Box<[f32]>,
+    q4_bias: Box<[f32]>,
+    all_zero: bool,
+}
+
+impl PreparedInput {
+    #[must_use]
+    pub fn new(max_in_dim: usize) -> Self {
+        let max_blocks = max_in_dim.div_ceil(Q4_BLOCK_SIZE).max(1);
+        Self {
+            q_data: vec![0_i8; max_in_dim].into_boxed_slice(),
+            w8_scale: 0.0,
+            q4_scales: vec![0.0_f32; max_blocks].into_boxed_slice(),
+            q4_bias: vec![0.0_f32; max_blocks].into_boxed_slice(),
+            all_zero: true,
+        }
+    }
+}
+
 /// Matriz linear quantizada (`W8A8` ou `Q4A8` por bloco de 32 com kernel SIMD em `ns-kernels`).
 #[derive(Debug, Clone)]
 pub struct QuantizedMatrix {
@@ -1035,6 +1060,325 @@ impl QuantizedMatrix {
                         }
                     }
                 });
+            }
+        }
+    }
+
+    /// Pré-quantiza `x` em `prep` conforme o formato interno da matriz (`W8` ou `Q4`).
+    pub fn prepare_input(&self, x: &[f32], prep: &mut PreparedInput) {
+        let in_dim = self.in_dim;
+        debug_assert_eq!(x.len(), in_dim);
+        debug_assert!(prep.q_data.len() >= in_dim);
+
+        match &self.storage {
+            QuantizedStorage::W8 { .. } => {
+                let scale = quantize_slice_symmetric(x, &mut prep.q_data[..in_dim]);
+                prep.w8_scale = scale;
+                prep.all_zero = scale == 0.0;
+            }
+            QuantizedStorage::Q4 { blocks_per_row, .. } => {
+                let n_blk = *blocks_per_row;
+                debug_assert!(prep.q4_scales.len() >= n_blk);
+                debug_assert!(prep.q4_bias.len() >= n_blk);
+                prep.all_zero = quantize_q8_blocks_into(
+                    x,
+                    &mut prep.q_data[..in_dim],
+                    &mut prep.q4_scales[..n_blk],
+                    &mut prep.q4_bias[..n_blk],
+                );
+            }
+        }
+    }
+
+    /// Calcula `out = W * x` na thread atual (sem disparar Rayon interno).
+    /// Ideal para matrizes pequenas (LoRAs) já executando dentro de um `rayon::scope`.
+    pub fn matvec_serial_into(&self, x: &[f32], q_input_scratch: &mut [i8], out: &mut [f32]) {
+        let in_dim = self.in_dim;
+        debug_assert_eq!(x.len(), in_dim);
+        debug_assert_eq!(out.len(), self.out_dim);
+        debug_assert!(q_input_scratch.len() >= in_dim);
+
+        match &self.storage {
+            QuantizedStorage::W8 { data, scales } => {
+                let qx = &mut q_input_scratch[..in_dim];
+                let scale_x = quantize_slice_symmetric(x, qx);
+                if scale_x == 0.0 {
+                    out.fill(0.0);
+                    return;
+                }
+                let qx_ref: &[i8] = qx;
+                for (row, dst) in out.iter_mut().enumerate() {
+                    let start = row * in_dim;
+                    let acc = dot_i8_unrolled(&data[start..start + in_dim], qx_ref);
+                    *dst = (acc as f32) * (scales[row] * scale_x);
+                }
+            }
+            QuantizedStorage::Q4 {
+                blocks,
+                blocks_per_row,
+            } => {
+                let qx = &mut q_input_scratch[..in_dim];
+                let n_blk = *blocks_per_row;
+                let use_nta = self.weight_bytes() >= NTA_PREFETCH_MIN_BYTES;
+
+                with_quantized_q8_blocks(x, qx, n_blk, |qx_ref, x_scales, x_bias, all_zero| {
+                    if all_zero {
+                        out.fill(0.0);
+                        return;
+                    }
+                    compute_q4_row_range(
+                        blocks, n_blk, 0, out, qx_ref, x_scales, x_bias, in_dim, use_nta,
+                    );
+                });
+            }
+        }
+    }
+
+    /// Versão em lote de 4 tokens de [`Self::matvec_serial_into`] (sem disparar Rayon interno).
+    pub fn matmul4_serial_into(
+        &self,
+        xs: [&[f32]; 4],
+        q_inputs: [&mut [i8]; 4],
+        outs: [&mut [f32]; 4],
+    ) {
+        let in_dim = self.in_dim;
+        debug_assert!(xs.iter().all(|x| x.len() == in_dim));
+        debug_assert!(outs.iter().all(|o| o.len() == self.out_dim));
+        debug_assert!(q_inputs.iter().all(|q| q.len() >= in_dim));
+
+        let [q0, q1, q2, q3] = q_inputs;
+        let q0 = &mut q0[..in_dim];
+        let q1 = &mut q1[..in_dim];
+        let q2 = &mut q2[..in_dim];
+        let q3 = &mut q3[..in_dim];
+
+        match &self.storage {
+            QuantizedStorage::W8 { data, scales } => {
+                let s0 = quantize_slice_symmetric(xs[0], q0);
+                let s1 = quantize_slice_symmetric(xs[1], q1);
+                let s2 = quantize_slice_symmetric(xs[2], q2);
+                let s3 = quantize_slice_symmetric(xs[3], q3);
+
+                if s0 == 0.0 && s1 == 0.0 && s2 == 0.0 && s3 == 0.0 {
+                    for out in outs {
+                        out.fill(0.0);
+                    }
+                    return;
+                }
+
+                let qx0: &[i8] = q0;
+                let qx1: &[i8] = q1;
+                let qx2: &[i8] = q2;
+                let qx3: &[i8] = q3;
+                let [out0, out1, out2, out3] = outs;
+
+                for row in 0..self.out_dim {
+                    let w_row = &data[row * in_dim..(row + 1) * in_dim];
+                    let sw = scales[row];
+                    out0[row] = (dot_i8_unrolled(w_row, qx0) as f32) * (sw * s0);
+                    out1[row] = (dot_i8_unrolled(w_row, qx1) as f32) * (sw * s1);
+                    out2[row] = (dot_i8_unrolled(w_row, qx2) as f32) * (sw * s2);
+                    out3[row] = (dot_i8_unrolled(w_row, qx3) as f32) * (sw * s3);
+                }
+            }
+            QuantizedStorage::Q4 {
+                blocks,
+                blocks_per_row,
+            } => {
+                let n_blk = *blocks_per_row;
+                let use_nta = self.weight_bytes() >= NTA_PREFETCH_MIN_BYTES;
+
+                with_quantized_q8_blocks_x4(
+                    xs,
+                    [q0, q1, q2, q3],
+                    n_blk,
+                    |qx_refs, x_scales, x_bias, all_zero| {
+                        if all_zero.iter().all(|&z| z) {
+                            for out in outs {
+                                out.fill(0.0);
+                            }
+                            return;
+                        }
+                        let [out0, out1, out2, out3] = outs;
+                        compute_q4_row_range_x4(
+                            blocks,
+                            n_blk,
+                            0,
+                            [out0, out1, out2, out3],
+                            qx_refs,
+                            x_scales,
+                            x_bias,
+                            in_dim,
+                            use_nta,
+                        );
+                    },
+                );
+            }
+        }
+    }
+
+    /// Agenda o cálculo de `out = W * prep` em fatias de `chunk_rows` dentro de um `rayon::scope`
+    /// já aberto (elimina barreiras redundantes entre matrizes independentes).
+    pub fn spawn_matvec_in_scope<'s>(
+        &'s self,
+        scope: &rayon::Scope<'s>,
+        prep: &'s PreparedInput,
+        out: &'s mut [f32],
+        chunk_rows: usize,
+    ) {
+        let in_dim = self.in_dim;
+        let chunk_rows = chunk_rows.max(1);
+        debug_assert_eq!(out.len(), self.out_dim);
+
+        if prep.all_zero {
+            out.fill(0.0);
+            return;
+        }
+
+        match &self.storage {
+            QuantizedStorage::W8 { data, scales } => {
+                let qx: &[i8] = &prep.q_data[..in_dim];
+                let scale_x = prep.w8_scale;
+                for (chunk_idx, chunk) in out.chunks_mut(chunk_rows).enumerate() {
+                    let row0 = chunk_idx * chunk_rows;
+                    scope.spawn(move |_| {
+                        for (i, dst) in chunk.iter_mut().enumerate() {
+                            let row = row0 + i;
+                            let start = row * in_dim;
+                            let acc = dot_i8_unrolled(&data[start..start + in_dim], qx);
+                            *dst = (acc as f32) * (scales[row] * scale_x);
+                        }
+                    });
+                }
+            }
+            QuantizedStorage::Q4 {
+                blocks,
+                blocks_per_row,
+            } => {
+                let n_blk = *blocks_per_row;
+                let use_nta = self.weight_bytes() >= NTA_PREFETCH_MIN_BYTES;
+                let qx: &[i8] = &prep.q_data[..in_dim];
+                let x_scales: &[f32] = &prep.q4_scales[..n_blk];
+                let x_bias: &[f32] = &prep.q4_bias[..n_blk];
+
+                for (chunk_idx, chunk) in out.chunks_mut(chunk_rows).enumerate() {
+                    let row0 = chunk_idx * chunk_rows;
+                    scope.spawn(move |_| {
+                        compute_q4_row_range(
+                            blocks, n_blk, row0, chunk, qx, x_scales, x_bias, in_dim, use_nta,
+                        );
+                    });
+                }
+            }
+        }
+    }
+
+    /// Versão em lote de 4 tokens de [`Self::spawn_matvec_in_scope`].
+    pub fn spawn_matmul4_in_scope<'s>(
+        &'s self,
+        scope: &rayon::Scope<'s>,
+        preps: [&'s PreparedInput; 4],
+        outs: [&'s mut [f32]; 4],
+        chunk_rows: usize,
+    ) {
+        let in_dim = self.in_dim;
+        let chunk_rows = chunk_rows.max(1);
+        debug_assert!(outs.iter().all(|o| o.len() == self.out_dim));
+
+        if preps.iter().all(|p| p.all_zero) {
+            for out in outs {
+                out.fill(0.0);
+            }
+            return;
+        }
+
+        let [out0, out1, out2, out3] = outs;
+
+        match &self.storage {
+            QuantizedStorage::W8 { data, scales } => {
+                let qx0: &[i8] = &preps[0].q_data[..in_dim];
+                let qx1: &[i8] = &preps[1].q_data[..in_dim];
+                let qx2: &[i8] = &preps[2].q_data[..in_dim];
+                let qx3: &[i8] = &preps[3].q_data[..in_dim];
+                let s0 = preps[0].w8_scale;
+                let s1 = preps[1].w8_scale;
+                let s2 = preps[2].w8_scale;
+                let s3 = preps[3].w8_scale;
+
+                for (chunk_idx, (((c0, c1), c2), c3)) in out0
+                    .chunks_mut(chunk_rows)
+                    .zip(out1.chunks_mut(chunk_rows))
+                    .zip(out2.chunks_mut(chunk_rows))
+                    .zip(out3.chunks_mut(chunk_rows))
+                    .enumerate()
+                {
+                    let row0 = chunk_idx * chunk_rows;
+                    scope.spawn(move |_| {
+                        for (i, (((d0, d1), d2), d3)) in c0
+                            .iter_mut()
+                            .zip(c1.iter_mut())
+                            .zip(c2.iter_mut())
+                            .zip(c3.iter_mut())
+                            .enumerate()
+                        {
+                            let row = row0 + i;
+                            let w_row = &data[row * in_dim..(row + 1) * in_dim];
+                            let sw = scales[row];
+                            *d0 = (dot_i8_unrolled(w_row, qx0) as f32) * (sw * s0);
+                            *d1 = (dot_i8_unrolled(w_row, qx1) as f32) * (sw * s1);
+                            *d2 = (dot_i8_unrolled(w_row, qx2) as f32) * (sw * s2);
+                            *d3 = (dot_i8_unrolled(w_row, qx3) as f32) * (sw * s3);
+                        }
+                    });
+                }
+            }
+            QuantizedStorage::Q4 {
+                blocks,
+                blocks_per_row,
+            } => {
+                let n_blk = *blocks_per_row;
+                let use_nta = self.weight_bytes() >= NTA_PREFETCH_MIN_BYTES;
+                let qx_refs: [&[i8]; 4] = [
+                    &preps[0].q_data[..in_dim],
+                    &preps[1].q_data[..in_dim],
+                    &preps[2].q_data[..in_dim],
+                    &preps[3].q_data[..in_dim],
+                ];
+                let x_scales: [&[f32]; 4] = [
+                    &preps[0].q4_scales[..n_blk],
+                    &preps[1].q4_scales[..n_blk],
+                    &preps[2].q4_scales[..n_blk],
+                    &preps[3].q4_scales[..n_blk],
+                ];
+                let x_bias: [&[f32]; 4] = [
+                    &preps[0].q4_bias[..n_blk],
+                    &preps[1].q4_bias[..n_blk],
+                    &preps[2].q4_bias[..n_blk],
+                    &preps[3].q4_bias[..n_blk],
+                ];
+
+                for (chunk_idx, (((c0, c1), c2), c3)) in out0
+                    .chunks_mut(chunk_rows)
+                    .zip(out1.chunks_mut(chunk_rows))
+                    .zip(out2.chunks_mut(chunk_rows))
+                    .zip(out3.chunks_mut(chunk_rows))
+                    .enumerate()
+                {
+                    let row0 = chunk_idx * chunk_rows;
+                    scope.spawn(move |_| {
+                        compute_q4_row_range_x4(
+                            blocks,
+                            n_blk,
+                            row0,
+                            [c0, c1, c2, c3],
+                            qx_refs,
+                            x_scales,
+                            x_bias,
+                            in_dim,
+                            use_nta,
+                        );
+                    });
+                }
             }
         }
     }

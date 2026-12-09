@@ -19,7 +19,7 @@ use crate::isa::{Expect, Op, Sym, decode_one, expect};
 use crate::isa_bank::{
     NeuralEntityBank, SlotFilter, extract_prompt_entities, find_entity_token_span,
 };
-use crate::quant::{QuantFormat, QuantizedMatrix};
+use crate::quant::{PreparedInput, QuantFormat, QuantizedMatrix};
 use crate::{SparseMoeFfn, SparseMoeScratch};
 
 const NEG_EXP_NEG_HALF: f32 = -0.606_530_66;
@@ -32,6 +32,7 @@ const MAX_ISA_REFLIST_ITEMS: usize = 16;
 /// Prefixo oficial do RWKV-7 G1 para pular o raciocínio (`<think></think`, sem fechar o `>`).
 /// Confira em `RWKV7-G1x-templates.txt` do model card se trocar de checkpoint.
 const NO_THINK_SUFFIX: &str = " <think></think";
+const TM_SCOPE_CHUNK_ROWS: usize = 256;
 
 fn default_arch() -> String {
     "rwkv7".to_owned()
@@ -1054,6 +1055,16 @@ struct Rwkv7Scratch {
     chunk4: Option<Box<Rwkv7Chunk4Scratch>>,
     cm_chunk_rows: usize,
     cm_partials: Box<[Box<[f32]>]>,
+    prep_r: PreparedInput,
+    prep_k: PreparedInput,
+    prep_v: PreparedInput,
+    x_shift_wa: Box<[f32]>,
+    x_shift_g: Box<[f32]>,
+    q_wa: Box<[i8]>,
+    q_g: Box<[i8]>,
+    q_v: Box<[i8]>,
+    lora_g: Box<[f32]>,
+    lora_v: Box<[f32]>,
 }
 
 impl Rwkv7Scratch {
@@ -1108,6 +1119,16 @@ impl Rwkv7Scratch {
             chunk4: None,
             cm_chunk_rows,
             cm_partials,
+            prep_r: PreparedInput::new(d),
+            prep_k: PreparedInput::new(d),
+            prep_v: PreparedInput::new(d),
+            x_shift_wa: vec![0.0; d].into_boxed_slice(),
+            x_shift_g: vec![0.0; d].into_boxed_slice(),
+            q_wa: vec![0_i8; max_in].into_boxed_slice(),
+            q_g: vec![0_i8; max_in].into_boxed_slice(),
+            q_v: vec![0_i8; max_in].into_boxed_slice(),
+            lora_g: vec![0.0; cfg.gate_lora_dim.max(1)].into_boxed_slice(),
+            lora_v: vec![0.0; cfg.v_lora_dim.max(1)].into_boxed_slice(),
         }
     }
 }
@@ -1135,6 +1156,16 @@ struct Rwkv7Chunk4Scratch {
     q_input: [Box<[i8]>; 4],
     cm_chunk_rows: usize,
     cm_partials: Box<[[Box<[f32]>; 4]]>,
+    prep_r: [PreparedInput; 4],
+    prep_k: [PreparedInput; 4],
+    prep_v: [PreparedInput; 4],
+    x_shift_wa: [Box<[f32]>; 4],
+    x_shift_g: [Box<[f32]>; 4],
+    q_wa: [Box<[i8]>; 4],
+    q_g: [Box<[i8]>; 4],
+    q_v: [Box<[i8]>; 4],
+    lora_g: [Box<[f32]>; 4],
+    lora_v: [Box<[f32]>; 4],
 }
 
 impl Rwkv7Chunk4Scratch {
@@ -1177,6 +1208,16 @@ impl Rwkv7Chunk4Scratch {
             q_input: i8_x4(max_in),
             cm_chunk_rows,
             cm_partials,
+            prep_r: std::array::from_fn(|_| PreparedInput::new(d)),
+            prep_k: std::array::from_fn(|_| PreparedInput::new(d)),
+            prep_v: std::array::from_fn(|_| PreparedInput::new(d)),
+            x_shift_wa: f32_x4(d),
+            x_shift_g: f32_x4(d),
+            q_wa: i8_x4(max_in),
+            q_g: i8_x4(max_in),
+            q_v: i8_x4(max_in),
+            lora_g: f32_x4(cfg.gate_lora_dim.max(1)),
+            lora_v: f32_x4(cfg.v_lora_dim.max(1)),
         }
     }
 }
@@ -1689,32 +1730,105 @@ impl Rwkv7Llm {
             layer_state.prev_x_tm.copy_from_slice(&scratch.x_ln);
 
             let tm = &block.tm;
+
+            // Pré-quantiza `r`, `k`, `v` em < 2 µs; ao final, `scratch.x_shift` retém `shift(x_v)` para `v_res`.
             shift_into(&scratch.x_ln, &scratch.dx, &tm.x_r, &mut scratch.x_shift);
             tm.receptance
-                .matvec_into(&scratch.x_shift, &mut scratch.q_input, &mut scratch.r);
+                .prepare_input(&scratch.x_shift, &mut scratch.prep_r);
 
             shift_into(&scratch.x_ln, &scratch.dx, &tm.x_k, &mut scratch.x_shift);
-            tm.key
-                .matvec_into(&scratch.x_shift, &mut scratch.q_input, &mut scratch.k);
+            tm.key.prepare_input(&scratch.x_shift, &mut scratch.prep_k);
 
             shift_into(&scratch.x_ln, &scratch.dx, &tm.x_v, &mut scratch.x_shift);
             tm.value
-                .matvec_into(&scratch.x_shift, &mut scratch.q_input, &mut scratch.v);
+                .prepare_input(&scratch.x_shift, &mut scratch.prep_v);
+
+            let w_ldim = self.cfg.decay_lora_dim;
+            let a_ldim = self.cfg.a_lora_dim;
+            let g_ldim = self.cfg.gate_lora_dim;
+
+            // Única barreira Rayon para r, k, v + todos os LoRAs (w, a, g, v_res).
+            {
+                let x_ln: &[f32] = &scratch.x_ln;
+                let dx: &[f32] = &scratch.dx;
+                let x_shift_v: &[f32] = &scratch.x_shift;
+                let prep_r = &scratch.prep_r;
+                let prep_k = &scratch.prep_k;
+                let prep_v = &scratch.prep_v;
+                let r_out: &mut [f32] = &mut scratch.r;
+                let k_out: &mut [f32] = &mut scratch.k;
+                let v_out: &mut [f32] = &mut scratch.v;
+                let w_out: &mut [f32] = &mut scratch.w_logit;
+                let a_out: &mut [f32] = &mut scratch.a_vec;
+                let g_out: &mut [f32] = &mut scratch.g_vec;
+                let vres_out: &mut [f32] = &mut scratch.tm_out;
+                let x_shift_wa: &mut [f32] = &mut scratch.x_shift_wa;
+                let x_shift_g: &mut [f32] = &mut scratch.x_shift_g;
+                let q_wa: &mut [i8] = &mut scratch.q_wa;
+                let q_g: &mut [i8] = &mut scratch.q_g;
+                let q_v: &mut [i8] = &mut scratch.q_v;
+                let lora_wa: &mut [f32] = &mut scratch.lora_buf;
+                let lora_g: &mut [f32] = &mut scratch.lora_g;
+                let lora_v: &mut [f32] = &mut scratch.lora_v;
+
+                rayon::scope(|s| {
+                    tm.receptance
+                        .spawn_matvec_in_scope(s, prep_r, r_out, TM_SCOPE_CHUNK_ROWS);
+                    tm.key
+                        .spawn_matvec_in_scope(s, prep_k, k_out, TM_SCOPE_CHUNK_ROWS);
+                    tm.value
+                        .spawn_matvec_in_scope(s, prep_v, v_out, TM_SCOPE_CHUNK_ROWS);
+
+                    // LoRAs `w` + `a` (~196k MACs somados) rodando em paralelo com r/k/v
+                    s.spawn(move |_| {
+                        shift_into(x_ln, dx, &tm.x_w, x_shift_wa);
+                        tm.w1
+                            .matvec_serial_into(x_shift_wa, q_wa, &mut lora_wa[..w_ldim]);
+                        for val in &mut lora_wa[..w_ldim] {
+                            *val = val.tanh();
+                        }
+                        tm.w2.matvec_serial_into(&lora_wa[..w_ldim], q_wa, w_out);
+                        for (dst, &bias) in w_out.iter_mut().zip(tm.w0.iter()) {
+                            *dst += bias;
+                        }
+
+                        shift_into(x_ln, dx, &tm.x_a, x_shift_wa);
+                        tm.a1
+                            .matvec_serial_into(x_shift_wa, q_wa, &mut lora_wa[..a_ldim]);
+                        tm.a2.matvec_serial_into(&lora_wa[..a_ldim], q_wa, a_out);
+                        for (dst, &bias) in a_out.iter_mut().zip(tm.a0.iter()) {
+                            *dst = sigmoid(bias + *dst);
+                        }
+                    });
+
+                    // LoRA `g` (~196k MACs) rodando em paralelo com r/k/v
+                    s.spawn(move |_| {
+                        shift_into(x_ln, dx, &tm.x_g, x_shift_g);
+                        tm.g1
+                            .matvec_serial_into(x_shift_g, q_g, &mut lora_g[..g_ldim]);
+                        for val in &mut lora_g[..g_ldim] {
+                            *val = sigmoid(*val);
+                        }
+                        tm.g2.matvec_serial_into(&lora_g[..g_ldim], q_g, g_out);
+                    });
+
+                    // LoRA `v_res` (camadas > 0) rodando em paralelo com r/k/v
+                    if layer_idx > 0
+                        && let Some(ref vr) = tm.v_res
+                    {
+                        let ldim = vr.lora_dim;
+                        s.spawn(move |_| {
+                            vr.v1
+                                .matvec_serial_into(x_shift_v, q_v, &mut lora_v[..ldim]);
+                            vr.v2.matvec_serial_into(&lora_v[..ldim], q_v, vres_out);
+                        });
+                    }
+                });
+            }
 
             if layer_idx == 0 {
                 scratch.v_first.copy_from_slice(&scratch.v);
             } else if let Some(ref vr) = tm.v_res {
-                let ldim = vr.lora_dim;
-                vr.v1.matvec_into(
-                    &scratch.x_shift,
-                    &mut scratch.q_input,
-                    &mut scratch.lora_buf[..ldim],
-                );
-                vr.v2.matvec_into(
-                    &scratch.lora_buf[..ldim],
-                    &mut scratch.q_input,
-                    &mut scratch.tm_out,
-                );
                 for c in 0..d {
                     let gate = sigmoid(vr.v0[c] + scratch.tm_out[c]);
                     scratch.v[c] += (scratch.v_first[c] - scratch.v[c]) * gate;
@@ -1962,61 +2076,248 @@ impl Rwkv7Llm {
 
             let tm = &block.tm;
 
-            // Receptance (r)
+            // Pré-quantiza os 4 tokens para `r`, `k`, `v`; `c4.x_shift` retém `shift(x_v)` para `v_res`.
             for t in 0..4 {
                 shift_into(&c4.x_ln[t], &c4.dx[t], &tm.x_r, &mut c4.x_shift[t]);
+                tm.receptance
+                    .prepare_input(&c4.x_shift[t], &mut c4.prep_r[t]);
             }
-            {
-                let [q0, q1, q2, q3] = &mut c4.q_input;
-                let [r0, r1, r2, r3] = &mut c4.r;
-                tm.receptance.matmul4_into(
-                    [
-                        &c4.x_shift[0][..],
-                        &c4.x_shift[1][..],
-                        &c4.x_shift[2][..],
-                        &c4.x_shift[3][..],
-                    ],
-                    [&mut q0[..], &mut q1[..], &mut q2[..], &mut q3[..]],
-                    [&mut r0[..], &mut r1[..], &mut r2[..], &mut r3[..]],
-                );
-            }
-
-            // Key (k)
             for t in 0..4 {
                 shift_into(&c4.x_ln[t], &c4.dx[t], &tm.x_k, &mut c4.x_shift[t]);
+                tm.key.prepare_input(&c4.x_shift[t], &mut c4.prep_k[t]);
             }
-            {
-                let [q0, q1, q2, q3] = &mut c4.q_input;
-                let [k0, k1, k2, k3] = &mut c4.k;
-                tm.key.matmul4_into(
-                    [
-                        &c4.x_shift[0][..],
-                        &c4.x_shift[1][..],
-                        &c4.x_shift[2][..],
-                        &c4.x_shift[3][..],
-                    ],
-                    [&mut q0[..], &mut q1[..], &mut q2[..], &mut q3[..]],
-                    [&mut k0[..], &mut k1[..], &mut k2[..], &mut k3[..]],
-                );
-            }
-
-            // Value (v) + residual v_first
             for t in 0..4 {
                 shift_into(&c4.x_ln[t], &c4.dx[t], &tm.x_v, &mut c4.x_shift[t]);
+                tm.value.prepare_input(&c4.x_shift[t], &mut c4.prep_v[t]);
             }
+
+            let w_ldim = self.cfg.decay_lora_dim;
+            let a_ldim = self.cfg.a_lora_dim;
+            let g_ldim = self.cfg.gate_lora_dim;
+
+            // Única barreira Rayon para r, k, v + todos os LoRAs em lote de 4 tokens.
             {
-                let [q0, q1, q2, q3] = &mut c4.q_input;
+                let x_ln = &c4.x_ln;
+                let dx = &c4.dx;
+                let x_shift_v = &c4.x_shift;
+                let prep_r = &c4.prep_r;
+                let prep_k = &c4.prep_k;
+                let prep_v = &c4.prep_v;
+                let [r0, r1, r2, r3] = &mut c4.r;
+                let [k0, k1, k2, k3] = &mut c4.k;
                 let [v0, v1, v2, v3] = &mut c4.v;
-                tm.value.matmul4_into(
-                    [
-                        &c4.x_shift[0][..],
-                        &c4.x_shift[1][..],
-                        &c4.x_shift[2][..],
-                        &c4.x_shift[3][..],
-                    ],
-                    [&mut q0[..], &mut q1[..], &mut q2[..], &mut q3[..]],
-                    [&mut v0[..], &mut v1[..], &mut v2[..], &mut v3[..]],
-                );
+                let w_logit = &mut c4.w_logit;
+                let a_vec = &mut c4.a_vec;
+                let g_vec = &mut c4.g_vec;
+                let vres_out = &mut c4.tm_out;
+                let x_shift_wa = &mut c4.x_shift_wa;
+                let x_shift_g = &mut c4.x_shift_g;
+                let q_wa = &mut c4.q_wa;
+                let q_g = &mut c4.q_g;
+                let q_v = &mut c4.q_v;
+                let lora_wa = &mut c4.lora_buf;
+                let lora_g = &mut c4.lora_g;
+                let lora_v = &mut c4.lora_v;
+
+                rayon::scope(|s| {
+                    tm.receptance.spawn_matmul4_in_scope(
+                        s,
+                        [&prep_r[0], &prep_r[1], &prep_r[2], &prep_r[3]],
+                        [&mut r0[..], &mut r1[..], &mut r2[..], &mut r3[..]],
+                        TM_SCOPE_CHUNK_ROWS,
+                    );
+                    tm.key.spawn_matmul4_in_scope(
+                        s,
+                        [&prep_k[0], &prep_k[1], &prep_k[2], &prep_k[3]],
+                        [&mut k0[..], &mut k1[..], &mut k2[..], &mut k3[..]],
+                        TM_SCOPE_CHUNK_ROWS,
+                    );
+                    tm.value.spawn_matmul4_in_scope(
+                        s,
+                        [&prep_v[0], &prep_v[1], &prep_v[2], &prep_v[3]],
+                        [&mut v0[..], &mut v1[..], &mut v2[..], &mut v3[..]],
+                        TM_SCOPE_CHUNK_ROWS,
+                    );
+
+                    // LoRAs `w` + `a` em paralelo com r/k/v
+                    s.spawn(move |_| {
+                        for t in 0..4 {
+                            shift_into(&x_ln[t], &dx[t], &tm.x_w, &mut x_shift_wa[t]);
+                        }
+                        {
+                            let [q0, q1, q2, q3] = &mut *q_wa;
+                            let [l0, l1, l2, l3] = &mut *lora_wa;
+                            tm.w1.matmul4_serial_into(
+                                [
+                                    &x_shift_wa[0][..],
+                                    &x_shift_wa[1][..],
+                                    &x_shift_wa[2][..],
+                                    &x_shift_wa[3][..],
+                                ],
+                                [&mut q0[..], &mut q1[..], &mut q2[..], &mut q3[..]],
+                                [
+                                    &mut l0[..w_ldim],
+                                    &mut l1[..w_ldim],
+                                    &mut l2[..w_ldim],
+                                    &mut l3[..w_ldim],
+                                ],
+                            );
+                        }
+                        for buf in &mut *lora_wa {
+                            for val in &mut buf[..w_ldim] {
+                                *val = val.tanh();
+                            }
+                        }
+                        {
+                            let [q0, q1, q2, q3] = &mut *q_wa;
+                            let [w0, w1, w2, w3] = &mut *w_logit;
+                            tm.w2.matmul4_serial_into(
+                                [
+                                    &lora_wa[0][..w_ldim],
+                                    &lora_wa[1][..w_ldim],
+                                    &lora_wa[2][..w_ldim],
+                                    &lora_wa[3][..w_ldim],
+                                ],
+                                [&mut q0[..], &mut q1[..], &mut q2[..], &mut q3[..]],
+                                [&mut w0[..], &mut w1[..], &mut w2[..], &mut w3[..]],
+                            );
+                        }
+                        for w_v in &mut *w_logit {
+                            for (dst, &bias) in w_v.iter_mut().zip(tm.w0.iter()) {
+                                *dst += bias;
+                            }
+                        }
+
+                        for t in 0..4 {
+                            shift_into(&x_ln[t], &dx[t], &tm.x_a, &mut x_shift_wa[t]);
+                        }
+                        {
+                            let [q0, q1, q2, q3] = &mut *q_wa;
+                            let [l0, l1, l2, l3] = &mut *lora_wa;
+                            tm.a1.matmul4_serial_into(
+                                [
+                                    &x_shift_wa[0][..],
+                                    &x_shift_wa[1][..],
+                                    &x_shift_wa[2][..],
+                                    &x_shift_wa[3][..],
+                                ],
+                                [&mut q0[..], &mut q1[..], &mut q2[..], &mut q3[..]],
+                                [
+                                    &mut l0[..a_ldim],
+                                    &mut l1[..a_ldim],
+                                    &mut l2[..a_ldim],
+                                    &mut l3[..a_ldim],
+                                ],
+                            );
+                        }
+                        {
+                            let [q0, q1, q2, q3] = &mut *q_wa;
+                            let [a0, a1, a2, a3] = &mut *a_vec;
+                            tm.a2.matmul4_serial_into(
+                                [
+                                    &lora_wa[0][..a_ldim],
+                                    &lora_wa[1][..a_ldim],
+                                    &lora_wa[2][..a_ldim],
+                                    &lora_wa[3][..a_ldim],
+                                ],
+                                [&mut q0[..], &mut q1[..], &mut q2[..], &mut q3[..]],
+                                [&mut a0[..], &mut a1[..], &mut a2[..], &mut a3[..]],
+                            );
+                        }
+                        for a_out in &mut *a_vec {
+                            for (dst, &bias) in a_out.iter_mut().zip(tm.a0.iter()) {
+                                *dst = sigmoid(bias + *dst);
+                            }
+                        }
+                    });
+
+                    // LoRA `g` em paralelo com r/k/v
+                    s.spawn(move |_| {
+                        for t in 0..4 {
+                            shift_into(&x_ln[t], &dx[t], &tm.x_g, &mut x_shift_g[t]);
+                        }
+                        {
+                            let [q0, q1, q2, q3] = &mut *q_g;
+                            let [l0, l1, l2, l3] = &mut *lora_g;
+                            tm.g1.matmul4_serial_into(
+                                [
+                                    &x_shift_g[0][..],
+                                    &x_shift_g[1][..],
+                                    &x_shift_g[2][..],
+                                    &x_shift_g[3][..],
+                                ],
+                                [&mut q0[..], &mut q1[..], &mut q2[..], &mut q3[..]],
+                                [
+                                    &mut l0[..g_ldim],
+                                    &mut l1[..g_ldim],
+                                    &mut l2[..g_ldim],
+                                    &mut l3[..g_ldim],
+                                ],
+                            );
+                        }
+                        for buf in &mut *lora_g {
+                            for val in &mut buf[..g_ldim] {
+                                *val = sigmoid(*val);
+                            }
+                        }
+                        {
+                            let [q0, q1, q2, q3] = &mut *q_g;
+                            let [g0, g1, g2, g3] = &mut *g_vec;
+                            tm.g2.matmul4_serial_into(
+                                [
+                                    &lora_g[0][..g_ldim],
+                                    &lora_g[1][..g_ldim],
+                                    &lora_g[2][..g_ldim],
+                                    &lora_g[3][..g_ldim],
+                                ],
+                                [&mut q0[..], &mut q1[..], &mut q2[..], &mut q3[..]],
+                                [&mut g0[..], &mut g1[..], &mut g2[..], &mut g3[..]],
+                            );
+                        }
+                    });
+
+                    // LoRA `v_res` (camadas > 0) em paralelo com r/k/v
+                    if layer_idx > 0
+                        && let Some(ref vr) = tm.v_res
+                    {
+                        let ldim = vr.lora_dim;
+                        s.spawn(move |_| {
+                            {
+                                let [q0, q1, q2, q3] = &mut *q_v;
+                                let [l0, l1, l2, l3] = &mut *lora_v;
+                                vr.v1.matmul4_serial_into(
+                                    [
+                                        &x_shift_v[0][..],
+                                        &x_shift_v[1][..],
+                                        &x_shift_v[2][..],
+                                        &x_shift_v[3][..],
+                                    ],
+                                    [&mut q0[..], &mut q1[..], &mut q2[..], &mut q3[..]],
+                                    [
+                                        &mut l0[..ldim],
+                                        &mut l1[..ldim],
+                                        &mut l2[..ldim],
+                                        &mut l3[..ldim],
+                                    ],
+                                );
+                            }
+                            {
+                                let [q0, q1, q2, q3] = &mut *q_v;
+                                let [o0, o1, o2, o3] = &mut *vres_out;
+                                vr.v2.matmul4_serial_into(
+                                    [
+                                        &lora_v[0][..ldim],
+                                        &lora_v[1][..ldim],
+                                        &lora_v[2][..ldim],
+                                        &lora_v[3][..ldim],
+                                    ],
+                                    [&mut q0[..], &mut q1[..], &mut q2[..], &mut q3[..]],
+                                    [&mut o0[..], &mut o1[..], &mut o2[..], &mut o3[..]],
+                                );
+                            }
+                        });
+                    }
+                });
             }
 
             if layer_idx == 0 {
@@ -2024,183 +2325,12 @@ impl Rwkv7Llm {
                     vf.copy_from_slice(v_src);
                 }
             } else if let Some(ref vr) = tm.v_res {
-                let ldim = vr.lora_dim;
-                {
-                    let [q0, q1, q2, q3] = &mut c4.q_input;
-                    let [l0, l1, l2, l3] = &mut c4.lora_buf;
-                    vr.v1.matmul4_into(
-                        [
-                            &c4.x_shift[0][..],
-                            &c4.x_shift[1][..],
-                            &c4.x_shift[2][..],
-                            &c4.x_shift[3][..],
-                        ],
-                        [&mut q0[..], &mut q1[..], &mut q2[..], &mut q3[..]],
-                        [
-                            &mut l0[..ldim],
-                            &mut l1[..ldim],
-                            &mut l2[..ldim],
-                            &mut l3[..ldim],
-                        ],
-                    );
-                }
-                {
-                    let [q0, q1, q2, q3] = &mut c4.q_input;
-                    let [o0, o1, o2, o3] = &mut c4.tm_out;
-                    vr.v2.matmul4_into(
-                        [
-                            &c4.lora_buf[0][..ldim],
-                            &c4.lora_buf[1][..ldim],
-                            &c4.lora_buf[2][..ldim],
-                            &c4.lora_buf[3][..ldim],
-                        ],
-                        [&mut q0[..], &mut q1[..], &mut q2[..], &mut q3[..]],
-                        [&mut o0[..], &mut o1[..], &mut o2[..], &mut o3[..]],
-                    );
-                }
                 for t in 0..4 {
                     for c in 0..d {
                         let gate = sigmoid(vr.v0[c] + c4.tm_out[t][c]);
                         c4.v[t][c] += (c4.v_first[t][c] - c4.v[t][c]) * gate;
                     }
                 }
-            }
-
-            // Decay (w_logit)
-            for t in 0..4 {
-                shift_into(&c4.x_ln[t], &c4.dx[t], &tm.x_w, &mut c4.x_shift[t]);
-            }
-            let w_ldim = self.cfg.decay_lora_dim;
-            {
-                let [q0, q1, q2, q3] = &mut c4.q_input;
-                let [l0, l1, l2, l3] = &mut c4.lora_buf;
-                tm.w1.matmul4_into(
-                    [
-                        &c4.x_shift[0][..],
-                        &c4.x_shift[1][..],
-                        &c4.x_shift[2][..],
-                        &c4.x_shift[3][..],
-                    ],
-                    [&mut q0[..], &mut q1[..], &mut q2[..], &mut q3[..]],
-                    [
-                        &mut l0[..w_ldim],
-                        &mut l1[..w_ldim],
-                        &mut l2[..w_ldim],
-                        &mut l3[..w_ldim],
-                    ],
-                );
-            }
-            for buf in &mut c4.lora_buf {
-                for val in &mut buf[..w_ldim] {
-                    *val = val.tanh();
-                }
-            }
-            {
-                let [q0, q1, q2, q3] = &mut c4.q_input;
-                let [w0, w1, w2, w3] = &mut c4.w_logit;
-                tm.w2.matmul4_into(
-                    [
-                        &c4.lora_buf[0][..w_ldim],
-                        &c4.lora_buf[1][..w_ldim],
-                        &c4.lora_buf[2][..w_ldim],
-                        &c4.lora_buf[3][..w_ldim],
-                    ],
-                    [&mut q0[..], &mut q1[..], &mut q2[..], &mut q3[..]],
-                    [&mut w0[..], &mut w1[..], &mut w2[..], &mut w3[..]],
-                );
-            }
-            for w_vec in &mut c4.w_logit {
-                for (dst, &bias) in w_vec.iter_mut().zip(tm.w0.iter()) {
-                    *dst += bias;
-                }
-            }
-
-            // In-context learning rate (a_vec)
-            for t in 0..4 {
-                shift_into(&c4.x_ln[t], &c4.dx[t], &tm.x_a, &mut c4.x_shift[t]);
-            }
-            let a_ldim = self.cfg.a_lora_dim;
-            {
-                let [q0, q1, q2, q3] = &mut c4.q_input;
-                let [l0, l1, l2, l3] = &mut c4.lora_buf;
-                tm.a1.matmul4_into(
-                    [
-                        &c4.x_shift[0][..],
-                        &c4.x_shift[1][..],
-                        &c4.x_shift[2][..],
-                        &c4.x_shift[3][..],
-                    ],
-                    [&mut q0[..], &mut q1[..], &mut q2[..], &mut q3[..]],
-                    [
-                        &mut l0[..a_ldim],
-                        &mut l1[..a_ldim],
-                        &mut l2[..a_ldim],
-                        &mut l3[..a_ldim],
-                    ],
-                );
-            }
-            {
-                let [q0, q1, q2, q3] = &mut c4.q_input;
-                let [a0, a1, a2, a3] = &mut c4.a_vec;
-                tm.a2.matmul4_into(
-                    [
-                        &c4.lora_buf[0][..a_ldim],
-                        &c4.lora_buf[1][..a_ldim],
-                        &c4.lora_buf[2][..a_ldim],
-                        &c4.lora_buf[3][..a_ldim],
-                    ],
-                    [&mut q0[..], &mut q1[..], &mut q2[..], &mut q3[..]],
-                    [&mut a0[..], &mut a1[..], &mut a2[..], &mut a3[..]],
-                );
-            }
-            for a_out in &mut c4.a_vec {
-                for (dst, &bias) in a_out.iter_mut().zip(tm.a0.iter()) {
-                    *dst = sigmoid(bias + *dst);
-                }
-            }
-
-            // Gate (g_vec)
-            for t in 0..4 {
-                shift_into(&c4.x_ln[t], &c4.dx[t], &tm.x_g, &mut c4.x_shift[t]);
-            }
-            let g_ldim = self.cfg.gate_lora_dim;
-            {
-                let [q0, q1, q2, q3] = &mut c4.q_input;
-                let [l0, l1, l2, l3] = &mut c4.lora_buf;
-                tm.g1.matmul4_into(
-                    [
-                        &c4.x_shift[0][..],
-                        &c4.x_shift[1][..],
-                        &c4.x_shift[2][..],
-                        &c4.x_shift[3][..],
-                    ],
-                    [&mut q0[..], &mut q1[..], &mut q2[..], &mut q3[..]],
-                    [
-                        &mut l0[..g_ldim],
-                        &mut l1[..g_ldim],
-                        &mut l2[..g_ldim],
-                        &mut l3[..g_ldim],
-                    ],
-                );
-            }
-            for buf in &mut c4.lora_buf {
-                for val in &mut buf[..g_ldim] {
-                    *val = sigmoid(*val);
-                }
-            }
-            {
-                let [q0, q1, q2, q3] = &mut c4.q_input;
-                let [g0, g1, g2, g3] = &mut c4.g_vec;
-                tm.g2.matmul4_into(
-                    [
-                        &c4.lora_buf[0][..g_ldim],
-                        &c4.lora_buf[1][..g_ldim],
-                        &c4.lora_buf[2][..g_ldim],
-                        &c4.lora_buf[3][..g_ldim],
-                    ],
-                    [&mut q0[..], &mut q1[..], &mut q2[..], &mut q3[..]],
-                    [&mut g0[..], &mut g1[..], &mut g2[..], &mut g3[..]],
-                );
             }
 
             // Regra Delta WKV7: `head` por fora mantém cada bloco 64×64 (16 KiB) quente na L1 por 4 passos
