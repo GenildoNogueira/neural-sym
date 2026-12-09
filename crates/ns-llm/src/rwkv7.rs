@@ -3175,10 +3175,51 @@ fn wkv7_head_step(
     v: &[f32],
     kk: &[f32],
     a: &[f32],
-    ak_head: &mut [f32],
-    y_head: &mut [f32],
+    ak_scratch: &mut [f32],
+    out_y: &mut [f32],
 ) {
-    ns_kernels::wkv7_head_step(s_mat, r, w_decay, k_hat, v, kk, a, ak_head, y_head);
+    let n = r.len();
+    if n == 0 {
+        return;
+    }
+    for ((ak, &a_j), &kk_j) in ak_scratch.iter_mut().zip(a).zip(kk) {
+        *ak = a_j * kk_j;
+    }
+
+    for (i, (row, y_out)) in s_mat.chunks_exact_mut(n).zip(out_y.iter_mut()).enumerate() {
+        let sa_i = dot_f32_lanes(row, kk);
+        let v_i = v[i];
+        for (((s, &w), &ak), &kh) in row
+            .iter_mut()
+            .zip(w_decay)
+            .zip(ak_scratch.iter())
+            .zip(k_hat)
+        {
+            *s = *s * w - sa_i * ak + v_i * kh;
+        }
+        *y_out = dot_f32_lanes(row, r);
+    }
+}
+
+/// Produto escalar `f32` com 8 acumuladores independentes: permite ao LLVM vetorizar a redução
+/// (uma soma sequencial única não é vetorizável sem `-ffast-math`). A ordem de soma difere da
+/// versão escalar, então o resultado muda apenas por arredondamento de `f32`.
+#[inline]
+fn dot_f32_lanes(a: &[f32], b: &[f32]) -> f32 {
+    const LANES: usize = 8;
+    let mut acc = [0.0_f32; LANES];
+    let (a_chunks, a_rem) = a.as_chunks::<LANES>();
+    let (b_chunks, b_rem) = b.as_chunks::<LANES>();
+    for (ac, bc) in a_chunks.iter().zip(b_chunks) {
+        for ((s, &x), &y) in acc.iter_mut().zip(ac).zip(bc) {
+            *s += x * y;
+        }
+    }
+    let mut total: f32 = acc.iter().sum();
+    for (&x, &y) in a_rem.iter().zip(b_rem) {
+        total += x * y;
+    }
+    total
 }
 
 /// Carrega apenas o [`TokTrie`] do vocabulário RWKV World (`vocab.bin`) sem carregar os pesos do modelo.
