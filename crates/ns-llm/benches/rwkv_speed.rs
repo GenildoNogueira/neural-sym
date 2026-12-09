@@ -61,6 +61,10 @@ struct ModelBenchReport {
     decode_full: StepStats,
     decode_sparse_32: StepStats,
     e2e_isa: Option<(f64, usize)>,
+    // [EXP-VOCAB-FILTER]
+    pt_latin_rows: usize,
+    head_pt_latin: StepStats,
+    decode_pt_latin: StepStats,
 }
 
 fn percentile(sorted: &[u128], pct: usize) -> u128 {
@@ -768,6 +772,70 @@ fn bench_e2e_isa(model: &Rwkv7Llm) -> Option<(f64, usize)> {
     Some((avg_ms, ok_count))
 }
 
+// [EXP-VOCAB-FILTER] Medição A/B do vocabulário pt-BR/Latim usando scores_for_rows (caminho real do chat)
+fn bench_head_rows_scores(
+    model: &Rwkv7Llm,
+    rows: &[usize],
+) -> Result<StepStats, Box<dyn std::error::Error>> {
+    let mut state = Rwkv7State::new(model.config());
+    model.forward_hidden(model.config().bos_token_id, &mut state)?;
+    let mut scores = Vec::with_capacity(rows.len());
+
+    for _ in 0..16 {
+        model.project_rows_into(&mut state, rows, &mut scores);
+        black_box(argmax_slice(&scores));
+    }
+
+    let mut samples_ns = Vec::with_capacity(HEAD_ITERS);
+    let total_start = Instant::now();
+
+    for _ in 0..HEAD_ITERS {
+        let t0 = Instant::now();
+        model.project_rows_into(&mut state, rows, &mut scores);
+        let winner = rows[argmax_slice(&scores)];
+        samples_ns.push(t0.elapsed().as_nanos());
+        black_box(winner);
+    }
+
+    Ok(StepStats::from_nanos(
+        samples_ns,
+        total_start.elapsed(),
+        HEAD_ITERS,
+    ))
+}
+
+fn bench_decode_rows_scores(
+    model: &Rwkv7Llm,
+    rows: &[usize],
+) -> Result<StepStats, Box<dyn std::error::Error>> {
+    let prompt_ids = make_prompt_tokens(model.config().vocab_size, PREFILL_TOKENS);
+    let mut state = Rwkv7State::new(model.config());
+    let mut x_outs = vec![0.0_f32; 4 * model.config().d_model];
+    prefill_chunk4(model, &prompt_ids, &mut state, &mut x_outs)?;
+
+    let mut scores = Vec::with_capacity(rows.len());
+    let mut token = 1_usize;
+
+    let mut samples_ns = Vec::with_capacity(DECODE_STEPS);
+    let total_start = Instant::now();
+
+    for _ in 0..DECODE_STEPS {
+        let t0 = Instant::now();
+        model.forward_hidden(token, &mut state)?;
+        model.project_rows_into(&mut state, rows, &mut scores);
+        token = rows[argmax_slice(&scores)];
+        samples_ns.push(t0.elapsed().as_nanos());
+        black_box(token);
+    }
+
+    Ok(StepStats::from_nanos(
+        samples_ns,
+        total_start.elapsed(),
+        DECODE_STEPS,
+    ))
+}
+// === [EXP-VOCAB-FILTER] Fim ===
+
 fn run_suite(
     label: String,
     model: &Rwkv7Llm,
@@ -782,6 +850,10 @@ fn run_suite(
     let decode_full = bench_decode_full(model)?;
     let decode_sparse_32 = bench_decode_sparse(model, 32)?;
     let e2e_isa = bench_e2e_isa(model);
+    // [EXP-VOCAB-FILTER]
+    let pt_rows = model.build_pt_latin_vocab_rows();
+    let head_pt_latin = bench_head_rows_scores(model, &pt_rows)?;
+    let decode_pt_latin = bench_decode_rows_scores(model, &pt_rows)?;
 
     Ok(ModelBenchReport {
         label,
@@ -796,6 +868,9 @@ fn run_suite(
         head_32,
         decode_full,
         decode_sparse_32,
+        pt_latin_rows: pt_rows.len(),
+        head_pt_latin,
+        decode_pt_latin,
         e2e_isa,
     })
 }
@@ -809,6 +884,9 @@ fn print_row(label: &str, stats: StepStats) {
 
 fn print_report(r: &ModelBenchReport, cfg: &Rwkv7Config) {
     let chunk4_speedup = r.prefill_seq.mean_ms / r.prefill_chunk4.mean_ms.max(1e-9);
+    // [EXP-VOCAB-FILTER]
+    let vocab_filter_speedup = r.decode_full.mean_ms / r.decode_pt_latin.mean_ms.max(1e-9);
+    let vocab_filter_delta_ms = r.decode_pt_latin.mean_ms - r.decode_full.mean_ms;
 
     println!();
     println!(
@@ -845,12 +923,20 @@ fn print_report(r: &ModelBenchReport, cfg: &Rwkv7Config) {
     print_row("Prefill chunk4 (128 tok, matmul4_into)", r.prefill_chunk4);
     print_row("forward_hidden RWKV-7 (estado matricial)", r.hidden);
     print_row("head completa (V linhas + argmax)", r.head_full);
+    print_row(
+        &format!("head pt-BR/Latim ({} linhas)", r.pt_latin_rows),
+        r.head_pt_latin,
+    );
     print_row("head esparsa (256 linhas)", r.head_256);
     print_row("head esparsa (32 linhas)", r.head_32);
     println!(
         "---------------------------------------------+-------------+-------------+-------------+-----------------"
     );
     print_row("Decode denso (hidden + head completa)", r.decode_full);
+    print_row(
+        &format!("Decode pt-BR/Latim ({} linhas)", r.pt_latin_rows),
+        r.decode_pt_latin,
+    );
     print_row(
         "Decode esparso (hidden + head 32 linhas)",
         r.decode_sparse_32,
@@ -861,6 +947,10 @@ fn print_report(r: &ModelBenchReport, cfg: &Rwkv7Config) {
     println!(
         "  Ganho chunk4 vs sequencial: {:.2}x | FFN ReLU² esparsa: {:.1}% colunas puladas",
         chunk4_speedup, r.hidden_sparsity_pct
+    );
+    println!(
+        "  [EXP-VOCAB-FILTER] pt-BR/Latim ({}/{} linhas): {:+.3} ms/tok ({:.2}x vs Decode denso)",
+        r.pt_latin_rows, cfg.vocab_size, vocab_filter_delta_ms, vocab_filter_speedup
     );
     if let Some((avg_ms, ok_count)) = r.e2e_isa {
         println!(

@@ -562,6 +562,285 @@ impl QuantizedMatrix {
         }
     }
 
+    /// Calcula `out = W * x` em fatias de `chunk_rows` linhas e executa
+    /// `on_chunk(row0, chunk_out, partial)` dentro da **mesma barreira Rayon**
+    /// (zero sincronização extra entre `cm.key` e `cm.value`).
+    ///
+    /// Retorna quantas fatias de `partials` foram preenchidas (`0` se `x` for todo nulo).
+    pub fn matvec_fused_chunks<F>(
+        &self,
+        x: &[f32],
+        q_input_scratch: &mut [i8],
+        out: &mut [f32],
+        chunk_rows: usize,
+        partials: &mut [Box<[f32]>],
+        on_chunk: F,
+    ) -> usize
+    where
+        F: Fn(usize, &[f32], &mut [f32]) + Sync,
+    {
+        let chunk_rows = chunk_rows.max(1);
+        let n_chunks = self.out_dim.div_ceil(chunk_rows);
+        debug_assert_eq!(x.len(), self.in_dim);
+        debug_assert_eq!(out.len(), self.out_dim);
+        debug_assert!(q_input_scratch.len() >= self.in_dim);
+        debug_assert!(partials.len() >= n_chunks);
+
+        let partials = &mut partials[..n_chunks];
+        let in_dim = self.in_dim;
+        let use_parallel =
+            n_chunks > 1 && self.out_dim.saturating_mul(in_dim) >= PARALLEL_MATVEC_MIN_MACS;
+
+        match &self.storage {
+            QuantizedStorage::W8 { data, scales } => {
+                let qx = &mut q_input_scratch[..in_dim];
+                let scale_x = quantize_slice_symmetric(x, qx);
+                if scale_x == 0.0 {
+                    return 0;
+                }
+                let qx_ref: &[i8] = qx;
+
+                let run_chunk =
+                    |(chunk_idx, (chunk, partial)): (usize, (&mut [f32], &mut Box<[f32]>))| {
+                        let row0 = chunk_idx * chunk_rows;
+                        for (i, dst) in chunk.iter_mut().enumerate() {
+                            let row = row0 + i;
+                            let start = row * in_dim;
+                            let acc = dot_i8_unrolled(&data[start..start + in_dim], qx_ref);
+                            *dst = (acc as f32) * (scales[row] * scale_x);
+                        }
+                        on_chunk(row0, chunk, partial);
+                    };
+
+                if use_parallel {
+                    out.par_chunks_mut(chunk_rows)
+                        .zip(partials.par_iter_mut())
+                        .enumerate()
+                        .for_each(run_chunk);
+                } else {
+                    out.chunks_mut(chunk_rows)
+                        .zip(partials.iter_mut())
+                        .enumerate()
+                        .for_each(run_chunk);
+                }
+                n_chunks
+            }
+            QuantizedStorage::Q4 {
+                blocks,
+                blocks_per_row,
+            } => {
+                let qx = &mut q_input_scratch[..in_dim];
+                let n_blk = *blocks_per_row;
+                let use_nta = self.weight_bytes() >= NTA_PREFETCH_MIN_BYTES;
+
+                with_quantized_q8_blocks(x, qx, n_blk, |qx_ref, x_scales, x_bias, all_zero| {
+                    if all_zero {
+                        return 0;
+                    }
+
+                    let run_chunk =
+                        |(chunk_idx, (chunk, partial)): (usize, (&mut [f32], &mut Box<[f32]>))| {
+                            let row0 = chunk_idx * chunk_rows;
+                            compute_q4_row_range(
+                                blocks, n_blk, row0, chunk, qx_ref, x_scales, x_bias, in_dim,
+                                use_nta,
+                            );
+                            on_chunk(row0, chunk, partial);
+                        };
+
+                    if use_parallel {
+                        out.par_chunks_mut(chunk_rows)
+                            .zip(partials.par_iter_mut())
+                            .enumerate()
+                            .for_each(run_chunk);
+                    } else {
+                        out.chunks_mut(chunk_rows)
+                            .zip(partials.iter_mut())
+                            .enumerate()
+                            .for_each(run_chunk);
+                    }
+                    n_chunks
+                })
+            }
+        }
+    }
+
+    /// Versão em lote de 4 tokens de [`Self::matvec_fused_chunks`]: calcula `outs[0..4] = W * xs[0..4]`
+    /// por fatia de `chunk_rows` linhas e executa `on_chunk(row0, [c0, c1, c2, c3], partial_x4)`
+    /// dentro da **mesma barreira Rayon**.
+    ///
+    /// Retorna quantas fatias de `partials` foram preenchidas (`0` se os 4 `xs` forem nulos).
+    pub fn matmul4_fused_chunks<F>(
+        &self,
+        xs: [&[f32]; 4],
+        q_inputs: [&mut [i8]; 4],
+        outs: [&mut [f32]; 4],
+        chunk_rows: usize,
+        partials: &mut [[Box<[f32]>; 4]],
+        on_chunk: F,
+    ) -> usize
+    where
+        F: Fn(usize, [&[f32]; 4], &mut [Box<[f32]>; 4]) + Sync,
+    {
+        let in_dim = self.in_dim;
+        let chunk_rows = chunk_rows.max(1);
+        let n_chunks = self.out_dim.div_ceil(chunk_rows);
+        debug_assert!(xs.iter().all(|x| x.len() == in_dim));
+        debug_assert!(outs.iter().all(|o| o.len() == self.out_dim));
+        debug_assert!(q_inputs.iter().all(|q| q.len() >= in_dim));
+        debug_assert!(partials.len() >= n_chunks);
+
+        let partials = &mut partials[..n_chunks];
+        let [q0, q1, q2, q3] = q_inputs;
+        let q0 = &mut q0[..in_dim];
+        let q1 = &mut q1[..in_dim];
+        let q2 = &mut q2[..in_dim];
+        let q3 = &mut q3[..in_dim];
+        let use_parallel = n_chunks > 1
+            && self.out_dim.saturating_mul(in_dim).saturating_mul(4) >= PARALLEL_MATVEC_MIN_MACS;
+
+        match &self.storage {
+            QuantizedStorage::W8 { data, scales } => {
+                let s0 = quantize_slice_symmetric(xs[0], q0);
+                let s1 = quantize_slice_symmetric(xs[1], q1);
+                let s2 = quantize_slice_symmetric(xs[2], q2);
+                let s3 = quantize_slice_symmetric(xs[3], q3);
+
+                if s0 == 0.0 && s1 == 0.0 && s2 == 0.0 && s3 == 0.0 {
+                    return 0;
+                }
+
+                let qx0: &[i8] = q0;
+                let qx1: &[i8] = q1;
+                let qx2: &[i8] = q2;
+                let qx3: &[i8] = q3;
+                let [out0, out1, out2, out3] = outs;
+
+                let run_chunk = |chunk_idx: usize,
+                                 c0: &mut [f32],
+                                 c1: &mut [f32],
+                                 c2: &mut [f32],
+                                 c3: &mut [f32],
+                                 partial: &mut [Box<[f32]>; 4]| {
+                    let row0 = chunk_idx * chunk_rows;
+                    for (i, (((d0, d1), d2), d3)) in c0
+                        .iter_mut()
+                        .zip(c1.iter_mut())
+                        .zip(c2.iter_mut())
+                        .zip(c3.iter_mut())
+                        .enumerate()
+                    {
+                        let row = row0 + i;
+                        let w_row = &data[row * in_dim..(row + 1) * in_dim];
+                        let sw = scales[row];
+                        *d0 = (dot_i8_unrolled(w_row, qx0) as f32) * (sw * s0);
+                        *d1 = (dot_i8_unrolled(w_row, qx1) as f32) * (sw * s1);
+                        *d2 = (dot_i8_unrolled(w_row, qx2) as f32) * (sw * s2);
+                        *d3 = (dot_i8_unrolled(w_row, qx3) as f32) * (sw * s3);
+                    }
+                    on_chunk(row0, [c0, c1, c2, c3], partial);
+                };
+
+                if use_parallel {
+                    (
+                        out0.par_chunks_mut(chunk_rows),
+                        out1.par_chunks_mut(chunk_rows),
+                        out2.par_chunks_mut(chunk_rows),
+                        out3.par_chunks_mut(chunk_rows),
+                        partials.par_iter_mut(),
+                    )
+                        .into_par_iter()
+                        .enumerate()
+                        .for_each(|(idx, (c0, c1, c2, c3, partial))| {
+                            run_chunk(idx, c0, c1, c2, c3, partial);
+                        });
+                } else {
+                    for (idx, ((((c0, c1), c2), c3), partial)) in out0
+                        .chunks_mut(chunk_rows)
+                        .zip(out1.chunks_mut(chunk_rows))
+                        .zip(out2.chunks_mut(chunk_rows))
+                        .zip(out3.chunks_mut(chunk_rows))
+                        .zip(partials.iter_mut())
+                        .enumerate()
+                    {
+                        run_chunk(idx, c0, c1, c2, c3, partial);
+                    }
+                }
+                n_chunks
+            }
+            QuantizedStorage::Q4 {
+                blocks,
+                blocks_per_row,
+            } => {
+                let n_blk = *blocks_per_row;
+                let use_nta = self.weight_bytes() >= NTA_PREFETCH_MIN_BYTES;
+
+                with_quantized_q8_blocks_x4(
+                    xs,
+                    [q0, q1, q2, q3],
+                    n_blk,
+                    |qx_refs, x_scales, x_bias, all_zero| {
+                        if all_zero.iter().all(|&z| z) {
+                            return 0;
+                        }
+
+                        let [out0, out1, out2, out3] = outs;
+                        let run_chunk =
+                            |chunk_idx: usize,
+                             c0: &mut [f32],
+                             c1: &mut [f32],
+                             c2: &mut [f32],
+                             c3: &mut [f32],
+                             partial: &mut [Box<[f32]>; 4]| {
+                                let row0 = chunk_idx * chunk_rows;
+                                compute_q4_row_range_x4(
+                                    blocks,
+                                    n_blk,
+                                    row0,
+                                    [c0, c1, c2, c3],
+                                    qx_refs,
+                                    x_scales,
+                                    x_bias,
+                                    in_dim,
+                                    use_nta,
+                                );
+                                on_chunk(row0, [c0, c1, c2, c3], partial);
+                            };
+
+                        if use_parallel {
+                            (
+                                out0.par_chunks_mut(chunk_rows),
+                                out1.par_chunks_mut(chunk_rows),
+                                out2.par_chunks_mut(chunk_rows),
+                                out3.par_chunks_mut(chunk_rows),
+                                partials.par_iter_mut(),
+                            )
+                                .into_par_iter()
+                                .enumerate()
+                                .for_each(
+                                    |(idx, (c0, c1, c2, c3, partial))| {
+                                        run_chunk(idx, c0, c1, c2, c3, partial);
+                                    },
+                                );
+                        } else {
+                            for (idx, ((((c0, c1), c2), c3), partial)) in out0
+                                .chunks_mut(chunk_rows)
+                                .zip(out1.chunks_mut(chunk_rows))
+                                .zip(out2.chunks_mut(chunk_rows))
+                                .zip(out3.chunks_mut(chunk_rows))
+                                .zip(partials.iter_mut())
+                                .enumerate()
+                            {
+                                run_chunk(idx, c0, c1, c2, c3, partial);
+                            }
+                        }
+                        n_chunks
+                    },
+                )
+            }
+        }
+    }
+
     /// Avalia o produto escalar apenas sobre os índices de linha em `rows`
     /// e retorna o `TokenId` de maior score com desempate determinístico.
     pub fn argmax_rows(

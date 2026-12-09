@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use llguidance::toktrie::{TokRxInfo, TokTrie, TokenId};
@@ -64,6 +65,11 @@ const fn default_moe_top_k() -> usize {
     2
 }
 
+const fn fused_cm_chunk_rows(ffn_dim: usize) -> usize {
+    let target = ffn_dim.div_ceil(16);
+    if target > 256 { target } else { 256 }
+}
+
 /// Modo de decodificação usado por [`Rwkv7Llm`] em [`ConstrainedLlm::next_action`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DecodeMode {
@@ -75,6 +81,60 @@ pub enum DecodeMode {
     /// Força decodificação via Dual-Head ISA + `NeuralEntityBank` (Peças A + B + C).
     Isa,
 }
+
+// === [EXP-VOCAB-FILTER] Início — remover este bloco + campos de Rwkv7ChatSession se A/B não compensar ===
+
+/// Filtro opcional das linhas avaliadas na `head` durante o `chat` (experimento A/B).
+///
+/// Ativação por ambiente: `NS_CHAT_VOCAB_FILTER=pt_latin` (padrão: `Full`).
+/// Critério de permanência: ganho real >= 10% no `Decode filtrado` do `rwkv_speed`
+/// sem degradação perceptível em pt-BR/código.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChatVocabFilter {
+    /// Avalia todas as 65.536 linhas da `head` (padrão atual).
+    #[default]
+    Full,
+    /// Mantém EOS/BOS, todos os 256 bytes (fallback UTF-8), ASCII, Latin-1 (pt-BR) e símbolos comuns.
+    PtBrLatin,
+}
+
+impl ChatVocabFilter {
+    /// Lê `NS_CHAT_VOCAB_FILTER` (`pt_latin` / `pt-br` / `latin` / `1` ativa o filtro).
+    #[must_use]
+    pub fn from_env() -> Self {
+        match std::env::var("NS_CHAT_VOCAB_FILTER") {
+            Ok(val)
+                if matches!(
+                    val.trim().to_ascii_lowercase().as_str(),
+                    "1" | "pt_latin" | "pt-latin" | "pt_br" | "pt-br" | "latin"
+                ) =>
+            {
+                Self::PtBrLatin
+            }
+            _ => Self::Full,
+        }
+    }
+}
+
+fn is_pt_br_latin_char(ch: char) -> bool {
+    ch.is_ascii()
+        || ('\u{00A0}'..='\u{00FF}').contains(&ch)
+        || ('\u{2010}'..='\u{2027}').contains(&ch)
+        || matches!(
+            ch,
+            '€' | '™' | '≤' | '≥' | '≠' | '≈' | '√' | '∞' | '→' | '←' | '↔'
+        )
+}
+
+fn is_pt_br_latin_token(bytes: &[u8]) -> bool {
+    // Preserva todos os 256 bytes individuais para manter cobertura UTF-8 completa.
+    if bytes.len() <= 1 {
+        return true;
+    }
+    std::str::from_utf8(bytes).is_ok_and(|s| s.chars().all(is_pt_br_latin_char))
+}
+
+// === [EXP-VOCAB-FILTER] Fim dos tipos ===
 
 /// Configuração do motor RWKV-v7 ("Goose") compatível 1:1 com `training/finetune_rwkv7_g1.py`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -124,6 +184,9 @@ pub struct Rwkv7ChatSession<'a> {
     model: &'a Rwkv7Llm,
     state: Rwkv7State,
     logits_buf: Box<[f32]>,
+    // [EXP-VOCAB-FILTER]
+    allowed_rows: Option<Box<[usize]>>,
+    sparse_logits_buf: Vec<f32>,
     rng: ChatRng,
     turn_count: usize,
     total_tokens_seen: usize,
@@ -208,13 +271,30 @@ impl Rwkv7ChatSession<'_> {
         let mut generated_tokens = 0_usize;
 
         for _ in 0..sampling.max_new_tokens.max(1) {
-            self.model.head.matvec_into(
-                &self.state.scratch.x_out,
-                &mut self.state.scratch.q_input,
-                &mut self.logits_buf,
-            );
+            let (next_id, penalty_idx) = if let Some(ref allowed) = self.allowed_rows {
+                self.model.head.scores_for_rows(
+                    &self.state.scratch.x_out,
+                    allowed,
+                    &mut self.state.scratch.q_input,
+                    &mut self.sparse_logits_buf,
+                );
+                let local_idx = sample_logits(
+                    &mut self.sparse_logits_buf,
+                    &recent,
+                    sampling,
+                    &mut self.rng,
+                );
+                (allowed[local_idx], local_idx)
+            } else {
+                self.model.head.matvec_into(
+                    &self.state.scratch.x_out,
+                    &mut self.state.scratch.q_input,
+                    &mut self.logits_buf,
+                );
+                let id = sample_logits(&mut self.logits_buf, &recent, sampling, &mut self.rng);
+                (id, id)
+            };
 
-            let next_id = sample_logits(&mut self.logits_buf, &recent, sampling, &mut self.rng);
             if next_id == self.model.cfg.eos_token_id {
                 break;
             }
@@ -222,7 +302,7 @@ impl Rwkv7ChatSession<'_> {
             if recent.len() >= 64 {
                 recent.pop_front();
             }
-            recent.push_back(next_id);
+            recent.push_back(penalty_idx);
 
             let tok_u32 = TokenId::try_from(next_id)
                 .map_err(|_| LlmError::Inference("generated token id exceeds u32".to_owned()))?;
@@ -263,6 +343,26 @@ impl Rwkv7ChatSession<'_> {
             state_bytes: self.state.state_bytes(),
             ffn_sparsity_ratio: Some(self.state.ffn_sparsity_ratio()),
         })
+    }
+
+    /// [EXP-VOCAB-FILTER] Altera o filtro de vocabulário da `head` e retorna quantas linhas ficam ativas.
+    pub fn set_vocab_filter(&mut self, filter: ChatVocabFilter) -> usize {
+        self.allowed_rows = match filter {
+            ChatVocabFilter::Full => None,
+            ChatVocabFilter::PtBrLatin => Some(self.model.build_pt_latin_vocab_rows()),
+        };
+        if let Some(ref rows) = self.allowed_rows {
+            self.sparse_logits_buf.reserve(rows.len());
+        }
+        self.active_vocab_size()
+    }
+
+    /// [EXP-VOCAB-FILTER] Quantidade de linhas efetivamente avaliadas na `head` por token gerado.
+    #[must_use]
+    pub fn active_vocab_size(&self) -> usize {
+        self.allowed_rows
+            .as_deref()
+            .map_or(self.model.cfg.vocab_size, <[usize]>::len)
     }
 }
 
@@ -627,6 +727,118 @@ impl SparseColQuantizedMatrix {
         active_cols
     }
 
+    /// Aplica `ReLU²` em `pre_act` (colunas `col_start..col_start + pre_act.len()`)
+    /// e acumula `out += W[:, col] * ReLU²(pre_act[i])` sem ler colunas zeradas.
+    /// Retorna quantas colunas ativas foram lidas.
+    pub fn accumulate_sparse_relu2_range(
+        &self,
+        col_start: usize,
+        pre_act: &[f32],
+        out: &mut [f32],
+    ) -> usize {
+        debug_assert!(col_start + pre_act.len() <= self.in_dim);
+        debug_assert_eq!(out.len(), self.out_dim);
+
+        let mut active_cols = 0_usize;
+        let out_dim = self.out_dim;
+
+        for (offset, &raw) in pre_act.iter().enumerate() {
+            if raw <= 0.0 {
+                continue;
+            }
+            let col = col_start + offset;
+            let factor = (raw * raw) * self.col_scales[col];
+            if factor == 0.0 {
+                continue;
+            }
+            active_cols += 1;
+            let col_slice = &self.cols_q[col * out_dim..(col + 1) * out_dim];
+            axpy_i8_1(col_slice, factor, out);
+        }
+
+        active_cols
+    }
+
+    /// Versão em lote de 4 tokens: lê cada coluna `cols_q[col]` **1 única vez** mesmo quando
+    /// 2, 3 ou 4 tokens do bloco ativam o mesmo neurônio.
+    /// Retorna `(total_activations, unique_cols_read)`.
+    pub fn accumulate_sparse_relu2_range_x4(
+        &self,
+        col_start: usize,
+        pre_acts: [&[f32]; 4],
+        outs: [&mut [f32]; 4],
+    ) -> (usize, usize) {
+        let len = pre_acts[0].len();
+        debug_assert!(pre_acts.iter().all(|a| a.len() == len));
+        debug_assert!(col_start + len <= self.in_dim);
+        debug_assert!(outs.iter().all(|o| o.len() == self.out_dim));
+
+        let [a0, a1, a2, a3] = pre_acts;
+        let [o0, o1, o2, o3] = outs;
+        let out_dim = self.out_dim;
+        let mut total_active = 0_usize;
+        let mut unique_cols = 0_usize;
+
+        for (offset, (((&r0, &r1), &r2), &r3)) in a0
+            .iter()
+            .zip(a1.iter())
+            .zip(a2.iter())
+            .zip(a3.iter())
+            .enumerate()
+        {
+            if r0 <= 0.0 && r1 <= 0.0 && r2 <= 0.0 && r3 <= 0.0 {
+                continue;
+            }
+
+            let col = col_start + offset;
+            let scale = self.col_scales[col];
+            if scale == 0.0 {
+                continue;
+            }
+
+            let f0 = if r0 > 0.0 { (r0 * r0) * scale } else { 0.0 };
+            let f1 = if r1 > 0.0 { (r1 * r1) * scale } else { 0.0 };
+            let f2 = if r2 > 0.0 { (r2 * r2) * scale } else { 0.0 };
+            let f3 = if r3 > 0.0 { (r3 * r3) * scale } else { 0.0 };
+
+            let m0 = f0 > 0.0;
+            let m1 = f1 > 0.0;
+            let m2 = f2 > 0.0;
+            let m3 = f3 > 0.0;
+            let count = usize::from(m0) + usize::from(m1) + usize::from(m2) + usize::from(m3);
+            if count == 0 {
+                continue;
+            }
+
+            total_active += count;
+            unique_cols += 1;
+            let col_slice = &self.cols_q[col * out_dim..(col + 1) * out_dim];
+
+            match (m0, m1, m2, m3) {
+                (false, false, false, false) => {}
+                (true, false, false, false) => axpy_i8_1(col_slice, f0, o0),
+                (false, true, false, false) => axpy_i8_1(col_slice, f1, o1),
+                (false, false, true, false) => axpy_i8_1(col_slice, f2, o2),
+                (false, false, false, true) => axpy_i8_1(col_slice, f3, o3),
+                (true, true, false, false) => axpy_i8_2(col_slice, [f0, f1], [o0, o1]),
+                (true, false, true, false) => axpy_i8_2(col_slice, [f0, f2], [o0, o2]),
+                (true, false, false, true) => axpy_i8_2(col_slice, [f0, f3], [o0, o3]),
+                (false, true, true, false) => axpy_i8_2(col_slice, [f1, f2], [o1, o2]),
+                (false, true, false, true) => axpy_i8_2(col_slice, [f1, f3], [o1, o3]),
+                (false, false, true, true) => axpy_i8_2(col_slice, [f2, f3], [o2, o3]),
+                (true, true, true, false) => axpy_i8_3(col_slice, [f0, f1, f2], [o0, o1, o2]),
+                (true, true, false, true) => axpy_i8_3(col_slice, [f0, f1, f3], [o0, o1, o3]),
+                (true, false, true, true) => axpy_i8_3(col_slice, [f0, f2, f3], [o0, o2, o3]),
+                (false, true, true, true) => axpy_i8_3(col_slice, [f1, f2, f3], [o1, o2, o3]),
+                (true, true, true, true) => {
+                    axpy_i8_4(col_slice, [f0, f1, f2, f3], [o0, o1, o2, o3])
+                }
+            }
+        }
+
+        (total_active, unique_cols)
+    }
+
     #[must_use]
     pub const fn in_dim(&self) -> usize {
         self.in_dim
@@ -646,6 +858,60 @@ impl SparseColQuantizedMatrix {
     #[must_use]
     pub const fn weight_bytes(&self) -> usize {
         self.cols_q.len() + self.col_scales.len() * std::mem::size_of::<f32>()
+    }
+}
+
+#[inline]
+fn axpy_i8_1(col: &[i8], factor: f32, out: &mut [f32]) {
+    for (dst, &q) in out.iter_mut().zip(col.iter()) {
+        *dst += f32::from(q) * factor;
+    }
+}
+
+#[inline]
+fn axpy_i8_2(col: &[i8], factors: [f32; 2], outs: [&mut [f32]; 2]) {
+    let [f0, f1] = factors;
+    let [o0, o1] = outs;
+    for ((d0, d1), &q) in o0.iter_mut().zip(o1.iter_mut()).zip(col.iter()) {
+        let qf = f32::from(q);
+        *d0 += qf * f0;
+        *d1 += qf * f1;
+    }
+}
+
+#[inline]
+fn axpy_i8_3(col: &[i8], factors: [f32; 3], outs: [&mut [f32]; 3]) {
+    let [f0, f1, f2] = factors;
+    let [o0, o1, o2] = outs;
+    for (((d0, d1), d2), &q) in o0
+        .iter_mut()
+        .zip(o1.iter_mut())
+        .zip(o2.iter_mut())
+        .zip(col.iter())
+    {
+        let qf = f32::from(q);
+        *d0 += qf * f0;
+        *d1 += qf * f1;
+        *d2 += qf * f2;
+    }
+}
+
+#[inline]
+fn axpy_i8_4(col: &[i8], factors: [f32; 4], outs: [&mut [f32]; 4]) {
+    let [f0, f1, f2, f3] = factors;
+    let [o0, o1, o2, o3] = outs;
+    for ((((d0, d1), d2), d3), &q) in o0
+        .iter_mut()
+        .zip(o1.iter_mut())
+        .zip(o2.iter_mut())
+        .zip(o3.iter_mut())
+        .zip(col.iter())
+    {
+        let qf = f32::from(q);
+        *d0 += qf * f0;
+        *d1 += qf * f1;
+        *d2 += qf * f2;
+        *d3 += qf * f3;
     }
 }
 
@@ -786,6 +1052,8 @@ struct Rwkv7Scratch {
     q_input: Box<[i8]>,
     moe: Option<SparseMoeScratch>,
     chunk4: Option<Box<Rwkv7Chunk4Scratch>>,
+    cm_chunk_rows: usize,
+    cm_partials: Box<[Box<[f32]>]>,
 }
 
 impl Rwkv7Scratch {
@@ -805,6 +1073,12 @@ impl Rwkv7Scratch {
         } else {
             None
         };
+
+        let cm_chunk_rows = fused_cm_chunk_rows(cfg.ffn_dim);
+        let cm_n_chunks = cfg.ffn_dim.div_ceil(cm_chunk_rows).max(1);
+        let cm_partials: Box<[Box<[f32]>]> = (0..cm_n_chunks)
+            .map(|_| vec![0.0_f32; d].into_boxed_slice())
+            .collect();
 
         Self {
             x_emb: vec![0.0; d].into_boxed_slice(),
@@ -832,6 +1106,8 @@ impl Rwkv7Scratch {
             q_input: vec![0_i8; max_in].into_boxed_slice(),
             moe,
             chunk4: None,
+            cm_chunk_rows,
+            cm_partials,
         }
     }
 }
@@ -857,6 +1133,8 @@ struct Rwkv7Chunk4Scratch {
     tm_out: [Box<[f32]>; 4],
     cm_k: [Box<[f32]>; 4],
     q_input: [Box<[i8]>; 4],
+    cm_chunk_rows: usize,
+    cm_partials: Box<[[Box<[f32]>; 4]]>,
 }
 
 impl Rwkv7Chunk4Scratch {
@@ -872,6 +1150,12 @@ impl Rwkv7Chunk4Scratch {
 
         let f32_x4 = |len: usize| std::array::from_fn(|_| vec![0.0_f32; len].into_boxed_slice());
         let i8_x4 = |len: usize| std::array::from_fn(|_| vec![0_i8; len].into_boxed_slice());
+
+        let cm_chunk_rows = fused_cm_chunk_rows(cfg.ffn_dim);
+        let cm_n_chunks = cfg.ffn_dim.div_ceil(cm_chunk_rows).max(1);
+        let cm_partials: Box<[[Box<[f32]>; 4]]> = (0..cm_n_chunks)
+            .map(|_| std::array::from_fn(|_| vec![0.0_f32; d].into_boxed_slice()))
+            .collect();
 
         Self {
             x_emb: f32_x4(d),
@@ -891,6 +1175,8 @@ impl Rwkv7Chunk4Scratch {
             tm_out: f32_x4(d),
             cm_k: f32_x4(cfg.ffn_dim),
             q_input: i8_x4(max_in),
+            cm_chunk_rows,
+            cm_partials,
         }
     }
 }
@@ -1545,12 +1831,25 @@ impl Rwkv7Llm {
 
             match &block.cm.ffn {
                 ChannelMixingFfn::Dense { key, value } => {
-                    key.matvec_into(&scratch.x_shift, &mut scratch.q_input, &mut scratch.cm_k);
-                    for val in scratch.cm_k.iter_mut() {
-                        let r = val.max(0.0);
-                        *val = r * r;
+                    let active_cols = AtomicUsize::new(0);
+                    let used_chunks = key.matvec_fused_chunks(
+                        &scratch.x_shift,
+                        &mut scratch.q_input,
+                        &mut scratch.cm_k,
+                        scratch.cm_chunk_rows,
+                        &mut scratch.cm_partials,
+                        |row0, pre_act, partial| {
+                            partial.fill(0.0);
+                            let act = value.accumulate_sparse_relu2_range(row0, pre_act, partial);
+                            active_cols.fetch_add(act, Ordering::Relaxed);
+                        },
+                    );
+                    for partial in &scratch.cm_partials[..used_chunks] {
+                        for (dst, &v) in scratch.x.iter_mut().zip(partial.iter()) {
+                            *dst += v;
+                        }
                     }
-                    let active = value.accumulate_sparse(&scratch.cm_k, &mut scratch.x);
+                    let active = active_cols.load(Ordering::Relaxed);
                     let total_bytes = key.weight_bytes() + value.weight_bytes();
                     let read_bytes = key.weight_bytes() + active * value.col_stride_bytes();
                     state.total_ffn_cols =
@@ -1991,10 +2290,12 @@ impl Rwkv7Llm {
 
             match &block.cm.ffn {
                 ChannelMixingFfn::Dense { key, value } => {
-                    {
+                    let active_sum = AtomicUsize::new(0);
+                    let unique_cols = AtomicUsize::new(0);
+                    let used_chunks = {
                         let [q0, q1, q2, q3] = &mut c4.q_input;
                         let [c0, c1, c2, c3] = &mut c4.cm_k;
-                        key.matmul4_into(
+                        key.matmul4_fused_chunks(
                             [
                                 &c4.x_shift[0][..],
                                 &c4.x_shift[1][..],
@@ -2003,26 +2304,43 @@ impl Rwkv7Llm {
                             ],
                             [&mut q0[..], &mut q1[..], &mut q2[..], &mut q3[..]],
                             [&mut c0[..], &mut c1[..], &mut c2[..], &mut c3[..]],
-                        );
-                    }
-                    let mut active_sum = 0_usize;
-                    for (cm_vec, x_vec) in c4.cm_k.iter_mut().zip(c4.x.iter_mut()) {
-                        for val in cm_vec.iter_mut() {
-                            let r = val.max(0.0);
-                            *val = r * r;
+                            c4.cm_chunk_rows,
+                            &mut c4.cm_partials,
+                            |row0, pre_acts, partial_x4| {
+                                let [p0, p1, p2, p3] = partial_x4;
+                                p0.fill(0.0);
+                                p1.fill(0.0);
+                                p2.fill(0.0);
+                                p3.fill(0.0);
+                                let (act, uniq) = value.accumulate_sparse_relu2_range_x4(
+                                    row0,
+                                    pre_acts,
+                                    [p0, p1, p2, p3],
+                                );
+                                active_sum.fetch_add(act, Ordering::Relaxed);
+                                unique_cols.fetch_add(uniq, Ordering::Relaxed);
+                            },
+                        )
+                    };
+                    for partial_x4 in &c4.cm_partials[..used_chunks] {
+                        for (x_vec, p_vec) in c4.x.iter_mut().zip(partial_x4.iter()) {
+                            for (dst, &v) in x_vec.iter_mut().zip(p_vec.iter()) {
+                                *dst += v;
+                            }
                         }
-                        active_sum =
-                            active_sum.saturating_add(value.accumulate_sparse(cm_vec, x_vec));
                     }
+                    let active_total = active_sum.load(Ordering::Relaxed);
+                    let unique_total = unique_cols.load(Ordering::Relaxed);
                     let total_bytes = (key.weight_bytes() + value.weight_bytes()).saturating_mul(4);
-                    // `key` foi lida 1x da RAM para os 4 tokens; `value` leu apenas as colunas ativas.
+                    // `key` foi lida 1x para os 4 tokens; `value` leu 1x cada coluna ativa única.
                     let read_bytes = key
                         .weight_bytes()
-                        .saturating_add(active_sum.saturating_mul(value.col_stride_bytes()));
+                        .saturating_add(unique_total.saturating_mul(value.col_stride_bytes()));
                     state.total_ffn_cols = state
                         .total_ffn_cols
                         .saturating_add((self.cfg.ffn_dim as u64).saturating_mul(4));
-                    state.active_ffn_cols = state.active_ffn_cols.saturating_add(active_sum as u64);
+                    state.active_ffn_cols =
+                        state.active_ffn_cols.saturating_add(active_total as u64);
                     state.total_ffn_bytes =
                         state.total_ffn_bytes.saturating_add(total_bytes as u64);
                     state.read_ffn_bytes = state.read_ffn_bytes.saturating_add(read_bytes as u64);
@@ -2489,6 +2807,39 @@ impl Rwkv7Llm {
         Ok(self.tok_trie.decode_str(&lit_tokens))
     }
 
+    /// [EXP-VOCAB-FILTER] Constrói a lista ordenada de linhas pt-BR/Latim + 256 bytes do vocabulário.
+    #[must_use]
+    pub fn build_pt_latin_vocab_rows(&self) -> Box<[usize]> {
+        let mut rows = Vec::with_capacity(self.cfg.vocab_size / 3);
+        for id in 0..self.cfg.vocab_size {
+            if id == self.cfg.eos_token_id || id == self.cfg.bos_token_id {
+                rows.push(id);
+                continue;
+            }
+            if let Ok(tok_u32) = TokenId::try_from(id)
+                && is_pt_br_latin_token(self.tok_trie.token(tok_u32))
+            {
+                rows.push(id);
+            }
+        }
+        rows.into_boxed_slice()
+    }
+
+    /// [EXP-VOCAB-FILTER] Calcula os logits exatos apenas para `rows` (mesmo caminho usado no `chat` filtrado).
+    pub fn project_rows_into(
+        &self,
+        state: &mut Rwkv7State,
+        rows: &[usize],
+        out_scores: &mut Vec<f32>,
+    ) {
+        self.head.scores_for_rows(
+            &state.scratch.x_out,
+            rows,
+            &mut state.scratch.q_input,
+            out_scores,
+        );
+    }
+
     /// Inicia uma sessão de chat contínua com estado recorrente O(1) ancorado em `bos_token_id`.
     /// Se `system_prompt` for fornecido, é absorvido uma única vez no estado inicial.
     ///
@@ -2513,11 +2864,19 @@ impl Rwkv7Llm {
                 total_tokens_seen = total_tokens_seen.saturating_add(1);
             }
         }
+        let filter = ChatVocabFilter::from_env();
+        let allowed_rows = match filter {
+            ChatVocabFilter::Full => None,
+            ChatVocabFilter::PtBrLatin => Some(self.build_pt_latin_vocab_rows()),
+        };
+        let sparse_cap = allowed_rows.as_deref().map_or(0, <[usize]>::len);
 
         Ok(Rwkv7ChatSession {
             model: self,
             state,
             logits_buf: vec![0.0_f32; self.cfg.vocab_size].into_boxed_slice(),
+            allowed_rows,
+            sparse_logits_buf: Vec::with_capacity(sparse_cap),
             rng: ChatRng::from_clock(),
             turn_count: 0,
             total_tokens_seen,
@@ -3633,6 +3992,130 @@ mod tests {
         assert_eq!(q4.head.format(), QuantFormat::Q4);
 
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn fused_channel_mixing_matches_unfused_reference_for_w8_and_q4()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::quant::QuantFormat;
+
+        let d = 768_usize;
+        let ffn = 1024_usize; // 768 * 1024 = 786k >= PARALLEL_MATVEC_MIN_MACS (exercita Rayon)
+        let mut key_w = Vec::with_capacity(ffn * d);
+        for r in 0..ffn {
+            let sign = if r % 4 == 0 { 1.0_f32 } else { -1.0_f32 };
+            for c in 0..d {
+                key_w.push((((r * 17 + c * 11) % 59) as f32 - 20.0) * 0.01 * sign);
+            }
+        }
+        let mut val_w = Vec::with_capacity(d * ffn);
+        for r in 0..d {
+            for c in 0..ffn {
+                val_w.push((((r * 13 + c * 7) % 47) as f32 - 23.0) * 0.015);
+            }
+        }
+        let value = SparseColQuantizedMatrix::from_row_major_f32(&val_w, d, ffn)?;
+
+        let xs: [Vec<f32>; 4] = std::array::from_fn(|k| {
+            (0..d)
+                .map(|i| (((i * (19 + k * 5) + k * 7) % 43) as f32 - 21.0) * 0.04)
+                .collect()
+        });
+
+        for fmt in [QuantFormat::W8, QuantFormat::Q4] {
+            let key = QuantizedMatrix::from_f32_with_format(&key_w, ffn, d, fmt)?;
+
+            // Referência não fundida (4 tokens separados)
+            let mut ref_outs = vec![vec![0.0_f32; d]; 4];
+            let mut ref_active = [0_usize; 4];
+            let mut q_buf = vec![0_i8; d];
+            let mut cm_k = vec![0.0_f32; ffn];
+            for k in 0..4 {
+                key.matvec_into(&xs[k], &mut q_buf, &mut cm_k);
+                for v in &mut cm_k {
+                    let r = v.max(0.0);
+                    *v = r * r;
+                }
+                ref_active[k] = value.accumulate_sparse(&cm_k, &mut ref_outs[k]);
+            }
+
+            // 1) Fundido 1 token (`matvec_fused_chunks`)
+            let chunk_rows = 256_usize;
+            let n_chunks = ffn.div_ceil(chunk_rows);
+            let mut partials1: Box<[Box<[f32]>]> = (0..n_chunks)
+                .map(|_| vec![0.0_f32; d].into_boxed_slice())
+                .collect();
+            let act1 = AtomicUsize::new(0);
+            let used1 = key.matvec_fused_chunks(
+                &xs[0],
+                &mut q_buf,
+                &mut cm_k,
+                chunk_rows,
+                &mut partials1,
+                |row0, pre_act, partial| {
+                    partial.fill(0.0);
+                    act1.fetch_add(
+                        value.accumulate_sparse_relu2_range(row0, pre_act, partial),
+                        Ordering::Relaxed,
+                    );
+                },
+            );
+            let mut got1 = vec![0.0_f32; d];
+            for p in &partials1[..used1] {
+                for (dst, &v) in got1.iter_mut().zip(p.iter()) {
+                    *dst += v;
+                }
+            }
+            assert_eq!(act1.load(Ordering::Relaxed), ref_active[0]);
+            for (i, (&g, &e)) in got1.iter().zip(&ref_outs[0]).enumerate() {
+                assert!((g - e).abs() < 1e-3, "{fmt:?} fused1[{i}]: {g} vs {e}");
+            }
+
+            // 2) Fundido 4 tokens (`matmul4_fused_chunks`)
+            let mut q4: [Vec<i8>; 4] = std::array::from_fn(|_| vec![0_i8; d]);
+            let mut cm4: [Vec<f32>; 4] = std::array::from_fn(|_| vec![0.0_f32; ffn]);
+            let mut partials4: Box<[[Box<[f32]>; 4]]> = (0..n_chunks)
+                .map(|_| std::array::from_fn(|_| vec![0.0_f32; d].into_boxed_slice()))
+                .collect();
+            let act4 = AtomicUsize::new(0);
+            let [qb0, qb1, qb2, qb3] = &mut q4;
+            let [ck0, ck1, ck2, ck3] = &mut cm4;
+            let used4 = key.matmul4_fused_chunks(
+                [&xs[0], &xs[1], &xs[2], &xs[3]],
+                [qb0, qb1, qb2, qb3],
+                [ck0, ck1, ck2, ck3],
+                chunk_rows,
+                &mut partials4,
+                |row0, pre_acts, partial_x4| {
+                    let [p0, p1, p2, p3] = partial_x4;
+                    p0.fill(0.0);
+                    p1.fill(0.0);
+                    p2.fill(0.0);
+                    p3.fill(0.0);
+                    let (act, _) =
+                        value.accumulate_sparse_relu2_range_x4(row0, pre_acts, [p0, p1, p2, p3]);
+                    act4.fetch_add(act, Ordering::Relaxed);
+                },
+            );
+            let mut got4 = vec![vec![0.0_f32; d]; 4];
+            for p_x4 in &partials4[..used4] {
+                for (dst_vec, p_vec) in got4.iter_mut().zip(p_x4.iter()) {
+                    for (dst, &v) in dst_vec.iter_mut().zip(p_vec.iter()) {
+                        *dst += v;
+                    }
+                }
+            }
+            assert_eq!(
+                act4.load(Ordering::Relaxed),
+                ref_active.iter().sum::<usize>()
+            );
+            for k in 0..4 {
+                for (i, (&g, &e)) in got4[k].iter().zip(&ref_outs[k]).enumerate() {
+                    assert!((g - e).abs() < 1e-3, "{fmt:?} fused4[{k}][{i}]: {g} vs {e}");
+                }
+            }
+        }
         Ok(())
     }
 }
