@@ -8,6 +8,7 @@ license.workspace = true
 [features]
 default = []
 mock = []
+profile-stages = []
 custom-rwkv = [
     "dep:llguidance",
     "dep:rayon",

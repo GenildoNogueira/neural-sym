@@ -22,6 +22,158 @@ use crate::isa_bank::{
 use crate::quant::{PreparedInput, QuantFormat, QuantizedMatrix};
 use crate::{SparseMoeFfn, SparseMoeScratch};
 
+#[cfg(feature = "profile-stages")]
+mod stage_prof {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub struct StageProfile {
+        pub tokens: AtomicU64,
+        pub total_ns: AtomicU64,
+        pub norms_shift_ns: AtomicU64,
+        pub att_proj_ns: AtomicU64,
+        pub att_loras_ns: AtomicU64,
+        pub wkv7_state_ns: AtomicU64,
+        pub ffn_key_ns: AtomicU64,
+        pub ffn_value_ns: AtomicU64,
+    }
+
+    impl StageProfile {
+        const fn new() -> Self {
+            Self {
+                tokens: AtomicU64::new(0),
+                total_ns: AtomicU64::new(0),
+                norms_shift_ns: AtomicU64::new(0),
+                att_proj_ns: AtomicU64::new(0),
+                att_loras_ns: AtomicU64::new(0),
+                wkv7_state_ns: AtomicU64::new(0),
+                ffn_key_ns: AtomicU64::new(0),
+                ffn_value_ns: AtomicU64::new(0),
+            }
+        }
+    }
+
+    pub static STATS: StageProfile = StageProfile::new();
+
+    pub fn reset() {
+        STATS.tokens.store(0, Ordering::Relaxed);
+        STATS.total_ns.store(0, Ordering::Relaxed);
+        STATS.norms_shift_ns.store(0, Ordering::Relaxed);
+        STATS.att_proj_ns.store(0, Ordering::Relaxed);
+        STATS.att_loras_ns.store(0, Ordering::Relaxed);
+        STATS.wkv7_state_ns.store(0, Ordering::Relaxed);
+        STATS.ffn_key_ns.store(0, Ordering::Relaxed);
+        STATS.ffn_value_ns.store(0, Ordering::Relaxed);
+    }
+
+    pub fn print_report() {
+        let toks = STATS.tokens.load(Ordering::Relaxed);
+        if toks == 0 {
+            return;
+        }
+        let total = STATS.total_ns.load(Ordering::Relaxed).max(1);
+        let rows = [
+            (
+                "norms + emb + shift",
+                STATS.norms_shift_ns.load(Ordering::Relaxed),
+            ),
+            (
+                "att proj (r,k,v,o) ",
+                STATS.att_proj_ns.load(Ordering::Relaxed),
+            ),
+            (
+                "att LoRAs (w,a,v,g)",
+                STATS.att_loras_ns.load(Ordering::Relaxed),
+            ),
+            (
+                "WKV-7 state + GN   ",
+                STATS.wkv7_state_ns.load(Ordering::Relaxed),
+            ),
+            (
+                "ffn.key + ReLU^2   ",
+                STATS.ffn_key_ns.load(Ordering::Relaxed),
+            ),
+            (
+                "ffn.value (esparso)",
+                STATS.ffn_value_ns.load(Ordering::Relaxed),
+            ),
+        ];
+        let accounted: u64 = rows.iter().map(|(_, ns)| *ns).sum();
+        let other = total.saturating_sub(accounted);
+
+        let to_ms = |ns: u64| (ns as f64) / (toks as f64) / 1_000_000.0;
+        let to_pct = |ns: u64| (ns as f64) * 100.0 / (total as f64);
+
+        println!("\n=== Breakdown forward_hidden ({toks} tokens) ===");
+        println!("{:<22} | {:>10} | {:>7}", "Etapa", "ms/tok", "%");
+        println!("{:-<22}-+-{:-<10}-+-{:-<7}", "", "", "");
+        for (name, ns) in rows {
+            println!(
+                "{:<22} | {:>7.3} ms | {:>6.1}%",
+                name,
+                to_ms(ns),
+                to_pct(ns)
+            );
+        }
+        println!(
+            "{:<22} | {:>7.3} ms | {:>6.1}%",
+            "outros / residual",
+            to_ms(other),
+            to_pct(other)
+        );
+        println!("{:-<22}-+-{:-<10}-+-{:-<7}", "", "", "");
+        println!(
+            "{:<22} | {:>7.3} ms |  100.0%",
+            "TOTAL forward_hidden",
+            to_ms(total)
+        );
+        println!("=================================================\n");
+    }
+}
+
+pub fn reset_stage_profile() {
+    #[cfg(feature = "profile-stages")]
+    stage_prof::reset();
+}
+
+pub fn print_stage_profile() {
+    #[cfg(feature = "profile-stages")]
+    stage_prof::print_report();
+}
+
+#[cfg(feature = "profile-stages")]
+macro_rules! prof_start {
+    () => {
+        std::time::Instant::now()
+    };
+}
+#[cfg(not(feature = "profile-stages"))]
+macro_rules! prof_start {
+    () => {
+        ()
+    };
+}
+
+#[cfg(feature = "profile-stages")]
+macro_rules! prof_lap {
+    ($field:ident, $t:ident) => {{
+        let now = std::time::Instant::now();
+        stage_prof::STATS.$field.fetch_add(
+            now.duration_since($t).as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        #[allow(unused_assignments)]
+        {
+            $t = now;
+        }
+    }};
+}
+#[cfg(not(feature = "profile-stages"))]
+macro_rules! prof_lap {
+    ($field:ident, $t:ident) => {{
+        let _ = &mut $t;
+    }};
+}
+
 const NEG_EXP_NEG_HALF: f32 = -0.606_530_66;
 const ISA_OP_COUNT: usize = 9;
 const ISA_CTL_COUNT: usize = 3;
@@ -1013,15 +1165,15 @@ impl Rwkv7BlockWeights {
 struct Rwkv7LayerState {
     prev_x_tm: Box<[f32]>,
     prev_x_cm: Box<[f32]>,
-    state_mat: Box<[f32]>,
+    state_mat: StateMatrix,
 }
 
 impl Rwkv7LayerState {
-    fn new(d_model: usize, n_heads: usize, head_dim: usize) -> Self {
+    fn new(d_model: usize, n_heads: usize, head_dim: usize, precision: StatePrecision) -> Self {
         Self {
             prev_x_tm: vec![0.0; d_model].into_boxed_slice(),
             prev_x_cm: vec![0.0; d_model].into_boxed_slice(),
-            state_mat: vec![0.0; n_heads * head_dim * head_dim].into_boxed_slice(),
+            state_mat: StateMatrix::zeros(n_heads, head_dim, precision),
         }
     }
 }
@@ -1047,6 +1199,7 @@ struct Rwkv7Scratch {
     w_decay_head: Box<[f32]>,
     ak_head: Box<[f32]>,
     y_head: Box<[f32]>,
+    head_mat_f32: Box<[f32]>,
     rwkv: Box<[f32]>,
     tm_out: Box<[f32]>,
     cm_k: Box<[f32]>,
@@ -1111,6 +1264,7 @@ impl Rwkv7Scratch {
             w_decay_head: vec![0.0; hd].into_boxed_slice(),
             ak_head: vec![0.0; hd].into_boxed_slice(),
             y_head: vec![0.0; hd].into_boxed_slice(),
+            head_mat_f32: vec![0.0; hd * hd].into_boxed_slice(),
             rwkv: vec![0.0; d].into_boxed_slice(),
             tm_out: vec![0.0; d].into_boxed_slice(),
             cm_k: vec![0.0; cfg.ffn_dim].into_boxed_slice(),
@@ -1245,12 +1399,306 @@ fn copy_layers(dst: &mut [Rwkv7LayerState], src: &[Rwkv7LayerState]) {
     for (d_layer, s_layer) in dst.iter_mut().zip(src.iter()) {
         d_layer.prev_x_tm.copy_from_slice(&s_layer.prev_x_tm);
         d_layer.prev_x_cm.copy_from_slice(&s_layer.prev_x_cm);
-        d_layer.state_mat.copy_from_slice(&s_layer.state_mat);
+        d_layer.state_mat.copy_from(&s_layer.state_mat);
     }
 }
 
 fn common_prefix_len(a: &[TokenId], b: &[TokenId]) -> usize {
     a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+pub struct StateMatrixIter<'a> {
+    mat: &'a StateMatrix,
+    idx: usize,
+    len: usize,
+    hd: usize,
+}
+
+impl Iterator for StateMatrixIter<'_> {
+    type Item = f32;
+
+    #[inline]
+    fn next(&mut self) -> Option<f32> {
+        if self.idx >= self.len {
+            return None;
+        }
+        let i = self.idx;
+        self.idx += 1;
+        Some(match self.mat {
+            StateMatrix::F32(buf) => buf[i],
+            StateMatrix::F16(buf) => f16_bits_to_f32(buf[i]),
+            StateMatrix::Q8Row { data, scales } => f32::from(data[i]) * scales[i / self.hd],
+        })
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.len - self.idx;
+        (rem, Some(rem))
+    }
+}
+
+impl ExactSizeIterator for StateMatrixIter<'_> {}
+
+/// Formato de armazenamento do estado matricial `S` (`[n_heads, hd, hd]`) por camada.
+/// O cálculo dentro de `wkv7_head_step` ocorre sempre em `f32` num tile de 16 KiB na L1d.
+#[derive(Clone, Debug)]
+pub enum StateMatrix {
+    /// 4 bytes/elem — precisão máxima (zero conversão).
+    F32(Box<[f32]>),
+    /// 2 bytes/elem (IEEE-754 half) — corta tráfego de estado pela metade.
+    F16(Box<[u16]>),
+    /// ~1,0625 bytes/elem (int8 simétrico + 1 escala f32 por linha de `hd` elementos).
+    Q8Row { data: Box<[i8]>, scales: Box<[f32]> },
+}
+
+impl StateMatrix {
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::F32(buf) => buf.len(),
+            Self::F16(buf) => buf.len(),
+            Self::Q8Row { data, .. } => data.len(),
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Itera sobre todos os elementos do estado decodificados em `f32` (zero alocação).
+    #[must_use]
+    pub fn iter(&self) -> StateMatrixIter<'_> {
+        let (len, hd) = match self {
+            Self::F32(buf) => (buf.len(), 1),
+            Self::F16(buf) => (buf.len(), 1),
+            Self::Q8Row { data, scales } => {
+                let hd = if scales.is_empty() {
+                    1
+                } else {
+                    (data.len() / scales.len()).max(1)
+                };
+                (data.len(), hd)
+            }
+        };
+        StateMatrixIter {
+            mat: self,
+            idx: 0,
+            len,
+            hd,
+        }
+    }
+
+    #[must_use]
+    pub fn zeros(n_heads: usize, head_dim: usize, precision: StatePrecision) -> Self {
+        let elems = n_heads * head_dim * head_dim;
+        match precision {
+            StatePrecision::F32 => Self::F32(vec![0.0; elems].into_boxed_slice()),
+            StatePrecision::F16 => Self::F16(vec![0; elems].into_boxed_slice()),
+            StatePrecision::Q8Row => Self::Q8Row {
+                data: vec![0; elems].into_boxed_slice(),
+                scales: vec![0.0; n_heads * head_dim].into_boxed_slice(),
+            },
+        }
+    }
+
+    pub fn clear(&mut self) {
+        match self {
+            Self::F32(buf) => buf.fill(0.0),
+            Self::F16(buf) => buf.fill(0),
+            Self::Q8Row { data, scales } => {
+                data.fill(0);
+                scales.fill(0.0);
+            }
+        }
+    }
+
+    pub fn copy_from(&mut self, src: &Self) {
+        match (self, src) {
+            (Self::F32(d), Self::F32(s)) => d.copy_from_slice(s),
+            (Self::F16(d), Self::F16(s)) => d.copy_from_slice(s),
+            (
+                Self::Q8Row {
+                    data: dd,
+                    scales: ds,
+                },
+                Self::Q8Row {
+                    data: sd,
+                    scales: ss,
+                },
+            ) => {
+                dd.copy_from_slice(sd);
+                ds.copy_from_slice(ss);
+            }
+            (dst, src) => *dst = src.clone(),
+        }
+    }
+
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Self::F32(buf) => buf.len() * std::mem::size_of::<f32>(),
+            Self::F16(buf) => buf.len() * std::mem::size_of::<u16>(),
+            Self::Q8Row { data, scales } => data.len() + scales.len() * std::mem::size_of::<f32>(),
+        }
+    }
+
+    #[inline]
+    pub fn with_head_f32<F>(&mut self, head: usize, hd: usize, tile: &mut [f32], f: F)
+    where
+        F: FnOnce(&mut [f32]),
+    {
+        let mat_len = hd * hd;
+        let mat_off = head * mat_len;
+        match self {
+            Self::F32(buf) => {
+                f(&mut buf[mat_off..mat_off + mat_len]);
+            }
+            Self::F16(buf) => {
+                let slice = &mut buf[mat_off..mat_off + mat_len];
+                for (dst, &src) in tile[..mat_len].iter_mut().zip(slice.iter()) {
+                    *dst = f16_bits_to_f32(src);
+                }
+                f(&mut tile[..mat_len]);
+                for (dst, &src) in slice.iter_mut().zip(tile[..mat_len].iter()) {
+                    *dst = f32_to_f16_bits_sat(src);
+                }
+            }
+            Self::Q8Row { data, scales } => {
+                let row_off = head * hd;
+                let data_slice = &mut data[mat_off..mat_off + mat_len];
+                let scale_slice = &mut scales[row_off..row_off + hd];
+
+                for r in 0..hd {
+                    let s = scale_slice[r];
+                    let base = r * hd;
+                    let src_row = &data_slice[base..base + hd];
+                    let dst_row = &mut tile[base..base + hd];
+                    for c in 0..hd {
+                        dst_row[c] = f32::from(src_row[c]) * s;
+                    }
+                }
+
+                f(&mut tile[..mat_len]);
+
+                for r in 0..hd {
+                    let base = r * hd;
+                    let src_row = &tile[base..base + hd];
+                    let mut max_abs = 0.0_f32;
+                    for &v in src_row {
+                        let a = v.abs();
+                        if a > max_abs {
+                            max_abs = a;
+                        }
+                    }
+                    let dst_row = &mut data_slice[base..base + hd];
+                    if max_abs == 0.0 {
+                        scale_slice[r] = 0.0;
+                        dst_row.fill(0);
+                    } else {
+                        let scale = max_abs / 127.0;
+                        let inv_scale = 127.0 / max_abs;
+                        scale_slice[r] = scale;
+                        for c in 0..hd {
+                            dst_row[c] =
+                                (src_row[c] * inv_scale).round().clamp(-127.0, 127.0) as i8;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Converte `f16` (bits IEEE-754) para `f32` em Rust 100% seguro.
+/// Dica: se adicionar a crate `half` com `features = ["use-intrinsics"]`, pode trocar o loop
+/// `Self::F16` por `convert_to_f32_slice` / `convert_from_f32_slice` para usar `f16c` em hardware.
+#[inline]
+fn f16_bits_to_f32(h: u16) -> f32 {
+    let sign = (u32::from(h) & 0x8000) << 16;
+    let exp = u32::from((h >> 10) & 0x1F);
+    let mut mant = u32::from(h & 0x03FF);
+
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        let mut exp_f = 127_u32 - 14;
+        while (mant & 0x0400) == 0 {
+            mant <<= 1;
+            exp_f -= 1;
+        }
+        mant &= 0x03FF;
+        return f32::from_bits(sign | (exp_f << 23) | (mant << 13));
+    }
+    if exp == 31 {
+        return f32::from_bits(sign | 0x7F80_0000 | (mant << 13));
+    }
+    f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatePrecision {
+    F32,
+    F16,
+    Q8Row,
+}
+
+impl StatePrecision {
+    /// Escolhe o formato mais preciso que ainda mantém o estado total (todas as camadas)
+    /// dentro de `l3_budget_bytes` (ex.: `6 * 1024 * 1024` para i3-N305).
+    /// Nunca desce abaixo de `Q8Row` para preservar estabilidade numérica da regra delta.
+    #[must_use]
+    pub fn choose_for_l3_budget(
+        n_layers: usize,
+        d_model: usize,
+        head_dim: usize,
+        l3_budget_bytes: usize,
+    ) -> Self {
+        let total_elems = n_layers * d_model * head_dim;
+        let prev_x_bytes = n_layers * 2 * d_model * std::mem::size_of::<f32>();
+
+        let bytes_f32 = total_elems * 4 + prev_x_bytes;
+        if bytes_f32 <= l3_budget_bytes {
+            return Self::F32;
+        }
+
+        let bytes_f16 = total_elems * 2 + prev_x_bytes;
+        if bytes_f16 <= l3_budget_bytes {
+            return Self::F16;
+        }
+
+        Self::Q8Row
+    }
+}
+
+/// Converte `f32` para `f16` saturando em `±65504.0` para evitar `Inf` no estado recorrente.
+#[inline]
+fn f32_to_f16_bits_sat(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+    let mant = bits & 0x007F_FFFF;
+
+    if exp <= 0 {
+        if exp < -10 {
+            return sign;
+        }
+        let m = (mant | 0x0080_0000) >> (1 - exp);
+        return sign | (((m + 0x0000_1000) >> 13) as u16);
+    }
+    if exp >= 31 {
+        if exp == 143 && mant != 0 {
+            return sign | 0x7E00;
+        }
+        return sign | 0x7BFF;
+    }
+    let rounded = ((exp as u32) << 10) + ((mant + 0x0000_1000) >> 13);
+    if rounded >= 0x7C00 {
+        return sign | 0x7BFF;
+    }
+    sign | (rounded as u16)
 }
 
 /// Estado recorrente estritamente O(1) do RWKV-v7 (zero KV-Cache, zero alocações no decode).
@@ -1268,10 +1716,33 @@ impl Rwkv7State {
     #[must_use]
     pub fn new(cfg: &Rwkv7Config) -> Self {
         let n_heads = cfg.d_model / cfg.head_dim.max(1);
+        const DEFAULT_L3_BUDGET_BYTES: usize = 6 * 1024 * 1024;
+        let precision = match std::env::var("NS_STATE_PRECISION")
+            .ok()
+            .map(|v| v.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("f32") => StatePrecision::F32,
+            Some("f16") => StatePrecision::F16,
+            Some("q8" | "q8row") => StatePrecision::Q8Row,
+            _ => StatePrecision::choose_for_l3_budget(
+                cfg.n_layers,
+                cfg.d_model,
+                cfg.head_dim,
+                DEFAULT_L3_BUDGET_BYTES,
+            ),
+        };
+
         let mut layers = Vec::with_capacity(cfg.n_layers);
         for _ in 0..cfg.n_layers {
-            layers.push(Rwkv7LayerState::new(cfg.d_model, n_heads, cfg.head_dim));
+            layers.push(Rwkv7LayerState::new(
+                cfg.d_model,
+                n_heads,
+                cfg.head_dim,
+                precision,
+            ));
         }
+
         Self {
             layers: layers.into_boxed_slice(),
             scratch: Rwkv7Scratch::new(cfg),
@@ -1288,8 +1759,9 @@ impl Rwkv7State {
         self.layers
             .iter()
             .map(|l| {
-                (l.prev_x_tm.len() + l.prev_x_cm.len() + l.state_mat.len())
+                (l.prev_x_tm.len() + l.prev_x_cm.len())
                     .saturating_mul(std::mem::size_of::<f32>())
+                    .saturating_add(l.state_mat.byte_len())
             })
             .sum()
     }
@@ -1317,7 +1789,7 @@ impl Rwkv7State {
         for layer in self.layers.iter_mut() {
             layer.prev_x_tm.fill(0.0);
             layer.prev_x_cm.fill(0.0);
-            layer.state_mat.fill(0.0);
+            layer.state_mat.clear();
         }
         self.total_ffn_cols = 0;
         self.active_ffn_cols = 0;
@@ -1711,6 +2183,10 @@ impl Rwkv7Llm {
 
     /// Núcleo compartilhado das `n_layers` camadas RWKV-7: lê `state.scratch.x_emb` e grava `state.scratch.x_out`.
     fn forward_from_x_emb(&self, state: &mut Rwkv7State) -> Result<(), LlmError> {
+        let t_total = prof_start!();
+        #[allow(unused_mut)]
+        let mut t = t_total;
+
         let d = self.cfg.d_model;
         let eps = self.cfg.layer_norm_eps;
         let gn_eps = self.cfg.group_norm_eps;
@@ -1718,6 +2194,7 @@ impl Rwkv7Llm {
 
         let scratch = &mut state.scratch;
         layer_norm_into(&scratch.x_emb, &self.ln_in, eps, &mut scratch.x);
+        prof_lap!(norms_shift_ns, t);
 
         for (layer_idx, (block, layer_state)) in
             self.blocks.iter().zip(state.layers.iter_mut()).enumerate()
@@ -1742,6 +2219,7 @@ impl Rwkv7Llm {
             shift_into(&scratch.x_ln, &scratch.dx, &tm.x_v, &mut scratch.x_shift);
             tm.value
                 .prepare_input(&scratch.x_shift, &mut scratch.prep_v);
+            prof_lap!(norms_shift_ns, t);
 
             let w_ldim = self.cfg.decay_lora_dim;
             let a_ldim = self.cfg.a_lora_dim;
@@ -1779,7 +2257,7 @@ impl Rwkv7Llm {
                     tm.value
                         .spawn_matvec_in_scope(s, prep_v, v_out, TM_SCOPE_CHUNK_ROWS);
 
-                    // LoRAs `w` + `a` (~196k MACs somados) rodando em paralelo com r/k/v
+                    // LoRAs `w` + `a` rodando em paralelo com r/k/v
                     s.spawn(move |_| {
                         shift_into(x_ln, dx, &tm.x_w, x_shift_wa);
                         tm.w1
@@ -1801,7 +2279,7 @@ impl Rwkv7Llm {
                         }
                     });
 
-                    // LoRA `g` (~196k MACs) rodando em paralelo com r/k/v
+                    // LoRA `g` rodando em paralelo com r/k/v
                     s.spawn(move |_| {
                         shift_into(x_ln, dx, &tm.x_g, x_shift_g);
                         tm.g1
@@ -1834,61 +2312,12 @@ impl Rwkv7Llm {
                     scratch.v[c] += (scratch.v_first[c] - scratch.v[c]) * gate;
                 }
             }
+            prof_lap!(att_proj_ns, t);
 
-            shift_into(&scratch.x_ln, &scratch.dx, &tm.x_w, &mut scratch.x_shift);
-            let w_ldim = self.cfg.decay_lora_dim;
-            tm.w1.matvec_into(
-                &scratch.x_shift,
-                &mut scratch.q_input,
-                &mut scratch.lora_buf[..w_ldim],
-            );
-            for val in &mut scratch.lora_buf[..w_ldim] {
-                *val = val.tanh();
-            }
-            tm.w2.matvec_into(
-                &scratch.lora_buf[..w_ldim],
-                &mut scratch.q_input,
-                &mut scratch.w_logit,
-            );
-            for c in 0..d {
-                scratch.w_logit[c] += tm.w0[c];
-            }
-
-            shift_into(&scratch.x_ln, &scratch.dx, &tm.x_a, &mut scratch.x_shift);
-            let a_ldim = self.cfg.a_lora_dim;
-            tm.a1.matvec_into(
-                &scratch.x_shift,
-                &mut scratch.q_input,
-                &mut scratch.lora_buf[..a_ldim],
-            );
-            tm.a2.matvec_into(
-                &scratch.lora_buf[..a_ldim],
-                &mut scratch.q_input,
-                &mut scratch.a_vec,
-            );
-            for c in 0..d {
-                scratch.a_vec[c] = sigmoid(tm.a0[c] + scratch.a_vec[c]);
-            }
-
-            shift_into(&scratch.x_ln, &scratch.dx, &tm.x_g, &mut scratch.x_shift);
-            let g_ldim = self.cfg.gate_lora_dim;
-            tm.g1.matvec_into(
-                &scratch.x_shift,
-                &mut scratch.q_input,
-                &mut scratch.lora_buf[..g_ldim],
-            );
-            for val in &mut scratch.lora_buf[..g_ldim] {
-                *val = sigmoid(*val);
-            }
-            tm.g2.matvec_into(
-                &scratch.lora_buf[..g_ldim],
-                &mut scratch.q_input,
-                &mut scratch.g_vec,
-            );
-
+            // Estado matricial WKV-7: cada head roda em f32 num tile de 16 KiB na L1d
+            // e persiste no formato escolhido para o orçamento de L3 (F32 / F16 / Q8Row).
             for head in 0..self.n_heads {
                 let off = head * hd;
-                let mat_off = head * hd * hd;
 
                 prepare_head_vectors(
                     &scratch.k[off..off + hd],
@@ -1901,17 +2330,21 @@ impl Rwkv7Llm {
                     &mut scratch.w_decay_head,
                 );
 
-                wkv7_head_step(
-                    &mut layer_state.state_mat[mat_off..mat_off + hd * hd],
-                    &scratch.r[off..off + hd],
-                    &scratch.w_decay_head,
-                    &scratch.k_hat_head,
-                    &scratch.v[off..off + hd],
-                    &scratch.kk_head,
-                    &scratch.a_vec[off..off + hd],
-                    &mut scratch.ak_head,
-                    &mut scratch.y_head,
-                );
+                layer_state
+                    .state_mat
+                    .with_head_f32(head, hd, &mut scratch.head_mat_f32, |s_mat| {
+                        wkv7_head_step(
+                            s_mat,
+                            &scratch.r[off..off + hd],
+                            &scratch.w_decay_head,
+                            &scratch.k_hat_head,
+                            &scratch.v[off..off + hd],
+                            &scratch.kk_head,
+                            &scratch.a_vec[off..off + hd],
+                            &mut scratch.ak_head,
+                            &mut scratch.y_head,
+                        );
+                    });
 
                 group_norm_and_bonus(
                     &scratch.y_head,
@@ -1925,6 +2358,7 @@ impl Rwkv7Llm {
                     &mut scratch.rwkv[off..off + hd],
                 );
             }
+            prof_lap!(wkv7_state_ns, t);
 
             for c in 0..d {
                 scratch.rwkv[c] *= scratch.g_vec[c];
@@ -1934,6 +2368,7 @@ impl Rwkv7Llm {
             for c in 0..d {
                 scratch.x[c] += scratch.tm_out[c];
             }
+            prof_lap!(att_loras_ns, t); // reutilizado aqui como `tm.output (W_o)`
 
             // 2. Channel-Mixing RWKV-7 (ReLU² com pulo físico de colunas zeradas)
             layer_norm_into(&scratch.x, &block.ln2, eps, &mut scratch.x_ln);
@@ -1942,6 +2377,7 @@ impl Rwkv7Llm {
                     + block.cm.x_k[c] * (layer_state.prev_x_cm[c] - scratch.x_ln[c]);
             }
             layer_state.prev_x_cm.copy_from_slice(&scratch.x_ln);
+            prof_lap!(norms_shift_ns, t);
 
             match &block.cm.ffn {
                 ChannelMixingFfn::Dense { key, value } => {
@@ -1994,9 +2430,23 @@ impl Rwkv7Llm {
                     }
                 }
             }
+            prof_lap!(ffn_key_ns, t); // Channel-Mixing fundido (key + ReLU² + value esparso)
         }
 
         layer_norm_into(&scratch.x, &self.ln_out, eps, &mut scratch.x_out);
+        prof_lap!(norms_shift_ns, t);
+
+        #[cfg(feature = "profile-stages")]
+        {
+            stage_prof::STATS
+                .tokens
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            stage_prof::STATS.total_ns.fetch_add(
+                t_total.elapsed().as_nanos() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+
         Ok(())
     }
 
@@ -2336,45 +2786,47 @@ impl Rwkv7Llm {
             // Regra Delta WKV7: `head` por fora mantém cada bloco 64×64 (16 KiB) quente na L1 por 4 passos
             for head in 0..self.n_heads {
                 let off = head * hd;
-                let mat_off = head * hd * hd;
-                let s_mat = &mut layer_state.state_mat[mat_off..mat_off + hd * hd];
 
-                for t in 0..4 {
-                    prepare_head_vectors(
-                        &c4.k[t][off..off + hd],
-                        &tm.k_k[off..off + hd],
-                        &tm.k_a[off..off + hd],
-                        &c4.a_vec[t][off..off + hd],
-                        &c4.w_logit[t][off..off + hd],
-                        &mut scratch.kk_head,
-                        &mut scratch.k_hat_head,
-                        &mut scratch.w_decay_head,
-                    );
+                layer_state
+                    .state_mat
+                    .with_head_f32(head, hd, &mut scratch.head_mat_f32, |s_mat| {
+                        for t in 0..4 {
+                            prepare_head_vectors(
+                                &c4.k[t][off..off + hd],
+                                &tm.k_k[off..off + hd],
+                                &tm.k_a[off..off + hd],
+                                &c4.a_vec[t][off..off + hd],
+                                &c4.w_logit[t][off..off + hd],
+                                &mut scratch.kk_head,
+                                &mut scratch.k_hat_head,
+                                &mut scratch.w_decay_head,
+                            );
 
-                    wkv7_head_step(
-                        s_mat,
-                        &c4.r[t][off..off + hd],
-                        &scratch.w_decay_head,
-                        &scratch.k_hat_head,
-                        &c4.v[t][off..off + hd],
-                        &scratch.kk_head,
-                        &c4.a_vec[t][off..off + hd],
-                        &mut scratch.ak_head,
-                        &mut scratch.y_head,
-                    );
+                            wkv7_head_step(
+                                s_mat,
+                                &c4.r[t][off..off + hd],
+                                &scratch.w_decay_head,
+                                &scratch.k_hat_head,
+                                &c4.v[t][off..off + hd],
+                                &scratch.kk_head,
+                                &c4.a_vec[t][off..off + hd],
+                                &mut scratch.ak_head,
+                                &mut scratch.y_head,
+                            );
 
-                    group_norm_and_bonus(
-                        &scratch.y_head,
-                        &c4.r[t][off..off + hd],
-                        &scratch.k_hat_head,
-                        &c4.v[t][off..off + hd],
-                        &tm.r_k[off..off + hd],
-                        &tm.ln_x.weight[off..off + hd],
-                        &tm.ln_x.bias[off..off + hd],
-                        gn_eps,
-                        &mut c4.rwkv[t][off..off + hd],
-                    );
-                }
+                            group_norm_and_bonus(
+                                &scratch.y_head,
+                                &c4.r[t][off..off + hd],
+                                &scratch.k_hat_head,
+                                &c4.v[t][off..off + hd],
+                                &tm.r_k[off..off + hd],
+                                &tm.ln_x.weight[off..off + hd],
+                                &tm.ln_x.bias[off..off + hd],
+                                gn_eps,
+                                &mut c4.rwkv[t][off..off + hd],
+                            );
+                        }
+                    });
             }
 
             for (rwkv_vec, g_vec) in c4.rwkv.iter_mut().zip(c4.g_vec.iter()) {
@@ -3964,7 +4416,7 @@ mod tests {
             .zip(state_seq.layers.iter())
             .enumerate()
         {
-            for (i, (&g, &e)) in lc4.state_mat.iter().zip(lseq.state_mat.iter()).enumerate() {
+            for (i, (g, e)) in lc4.state_mat.iter().zip(lseq.state_mat.iter()).enumerate() {
                 assert!((g - e).abs() < 1e-4, "layer {l} state_mat[{i}]: {g} vs {e}");
             }
             for (i, (&g, &e)) in lc4.prev_x_tm.iter().zip(lseq.prev_x_tm.iter()).enumerate() {
