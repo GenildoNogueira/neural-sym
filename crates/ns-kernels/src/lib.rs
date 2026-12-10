@@ -1,9 +1,14 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(clippy::all)]
 
+pub mod q3;
 pub mod w8;
 pub mod wkv7;
 
+pub use q3::{
+    Q3_BLOCK_SIZE, Q3Block, compute_q3_row_range, compute_q3_row_range_x4, dot_q3_row,
+    dot_q3_row_scalar, dot_q3_row_x4_scalar, quantize_row_q3,
+};
 pub use w8::{
     compute_w8_row_range, compute_w8_row_range_x4, dot_i8, dot_i8_scalar, dot_i8_x4,
     dot_i8_x4_scalar,
