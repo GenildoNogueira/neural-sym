@@ -23,16 +23,14 @@ pub struct AsvdKeyPredictor {
 pub struct AsvdKeyScratch {
     z: Box<[f32]>,
     q_z: Box<[i8]>,
-    scores_work: Box<[f32]>,
 }
 
 impl AsvdKeyScratch {
     #[must_use]
-    pub fn new(rank: usize, ffn_dim: usize) -> Self {
+    pub fn new(rank: usize, _ffn_dim: usize) -> Self {
         Self {
             z: vec![0.0_f32; rank.max(1)].into_boxed_slice(),
             q_z: vec![0_i8; rank.max(1)].into_boxed_slice(),
-            scores_work: vec![0.0_f32; ffn_dim].into_boxed_slice(),
         }
     }
 }
@@ -148,12 +146,7 @@ impl AsvdKeyPredictor {
         self.u_proj
             .matvec_into(&scratch.z[..r], &mut scratch.q_z[..r], scores_out);
 
-        scratch.scores_work.copy_from_slice(scores_out);
-        let pivot_idx = scores_out.len().saturating_sub(self.top_k);
-        let (_, nth, _) = scratch
-            .scores_work
-            .select_nth_unstable_by(pivot_idx, f32::total_cmp);
-        *nth
+        histogram_threshold_top_k(scores_out, self.top_k)
     }
 
     #[must_use]
@@ -170,6 +163,53 @@ impl AsvdKeyPredictor {
     pub const fn weight_bytes(&self) -> usize {
         self.v_proj.weight_bytes() + self.u_proj.weight_bytes()
     }
+}
+
+/// Encontra o limiar `tau` em O(N) via histograma de 256 bins na stack (`1 KiB` na L1d),
+/// eliminando cópia de `scores` e `select_nth_unstable_by` e garantindo `kept >= top_k`.
+#[inline]
+fn histogram_threshold_top_k(scores: &[f32], top_k: usize) -> f32 {
+    const BINS: usize = 256;
+    if scores.is_empty() || top_k >= scores.len() {
+        return f32::NEG_INFINITY;
+    }
+
+    let mut lo = f32::INFINITY;
+    let mut hi = f32::NEG_INFINITY;
+    for &v in scores {
+        if v < lo {
+            lo = v;
+        }
+        if v > hi {
+            hi = v;
+        }
+    }
+    if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+        return lo;
+    }
+
+    let range = hi - lo;
+    let inv_range = ((BINS - 1) as f32) / range;
+    let mut counts = [0_u32; BINS];
+    for &v in scores {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let b = (((v - lo) * inv_range) as usize).min(BINS - 1);
+        counts[b] += 1;
+    }
+
+    let target = top_k as u32;
+    let mut acc = 0_u32;
+    let mut chosen = 0_usize;
+    for b in (0..BINS).rev() {
+        acc += counts[b];
+        if acc >= target {
+            chosen = b;
+            break;
+        }
+    }
+
+    // Borda inferior do bin `chosen` com pequena folga de arredondamento f32 garante `kept >= top_k`.
+    lo + (chosen as f32) / inv_range - 1e-6 * range
 }
 
 #[cfg(test)]
