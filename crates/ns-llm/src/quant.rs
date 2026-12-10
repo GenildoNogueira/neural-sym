@@ -1,9 +1,10 @@
 use llguidance::toktrie::TokenId;
 use ns_core::models::QuantChoice;
-pub use ns_kernels::{Q4_BLOCK_SIZE, active_q4_backend};
 use ns_kernels::{
-    Q4Block, compute_q4_row_range, compute_q4_row_range_x4, dot_q4_row, f16_to_f32, f32_to_f16,
+    Q3Block, Q4Block, compute_q4_row_range, compute_q4_row_range_x4, dot_q4_row, f16_to_f32,
+    f32_to_f16,
 };
+pub use ns_kernels::{Q4_BLOCK_SIZE, active_q4_backend};
 use rayon::prelude::*;
 use safetensors::{Dtype, SafeTensors};
 
@@ -38,15 +39,6 @@ pub enum QuantFormat {
 }
 
 impl QuantFormat {
-    /// Lê a variável de ambiente `NS_WEIGHT_QUANT` (`w8` desativa Q4; padrão usa Q4 em matrizes grandes).
-    #[must_use]
-    pub fn from_env() -> Self {
-        match std::env::var("NS_WEIGHT_QUANT") {
-            Ok(val) if val.eq_ignore_ascii_case("w8") => Self::W8,
-            _ => Self::Q4,
-        }
-    }
-
     /// Lê a política padrão de `NS_WEIGHT_QUANT` (padrão: `QuantChoice::Q4Large`).
     #[must_use]
     pub fn policy_from_env() -> QuantChoice {
@@ -78,12 +70,6 @@ impl QuantFormat {
                 }
             }
         }
-    }
-
-    /// Precisão mista por tamanho de matriz usando `NS_WEIGHT_QUANT`.
-    #[must_use]
-    pub fn from_env_for_shape(out_dim: usize, in_dim: usize) -> Self {
-        Self::for_policy_and_shape(Self::policy_from_env(), out_dim, in_dim)
     }
 }
 
@@ -1615,9 +1601,76 @@ fn dot_i8_unrolled(a: &[i8], b: &[i8]) -> i32 {
         .sum()
 }
 
+fn weights(out: usize, inn: usize) -> Vec<f32> {
+    (0..out * inn)
+        .map(|i| (((i * 2654435761usize) >> 7) % 255) as f32 / 127.0 - 1.0)
+        .collect()
+}
+
+fn input(n: usize, seed: usize) -> Vec<f32> {
+    (0..n)
+        .map(|i| (((i + seed) * 40503) % 200) as f32 / 100.0 - 1.0)
+        .collect()
+}
+
+fn mats(out: usize, inn: usize) -> Vec<(QuantFormat, QuantizedMatrix)> {
+    let w = weights(out, inn);
+    [QuantFormat::W8, QuantFormat::Q4]
+        .into_iter()
+        .map(|f| {
+            (
+                f,
+                QuantizedMatrix::from_f32_with_format(&w, out, inn, f).unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn lcg(seed: &mut u64) -> f32 {
+    *seed = seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    ((*seed >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+}
+
+/// Quantiza `x` em blocos de 32 (Q8) como o runtime: devolve (qx, x_scales, x_bias4).
+fn quant_x(x: &[f32]) -> (Vec<i8>, Vec<f32>, Vec<f32>) {
+    let mut qx = vec![0_i8; x.len()];
+    let mut scales = Vec::new();
+    let mut bias4 = Vec::new();
+    for (xc, qc) in x.chunks(32).zip(qx.chunks_mut(32)) {
+        let max_abs = xc.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+        let scale = if max_abs == 0.0 { 0.0 } else { max_abs / 127.0 };
+        let inv = if scale == 0.0 { 0.0 } else { 1.0 / scale };
+        let mut sum = 0_i32;
+        for (q, &v) in qc.iter_mut().zip(xc) {
+            *q = (v * inv).round().clamp(-127.0, 127.0) as i8;
+            sum += i32::from(*q);
+        }
+        scales.push(scale);
+        bias4.push(4.0 * scale * sum as f32);
+    }
+    (qx, scales, bias4)
+}
+
+fn dequant_row(blocks: &[Q3Block], n: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(blocks.len() * 64);
+    for b in blocks {
+        let s = f16_to_f32(b.scale_f16);
+        for i in 0..64 {
+            let low = (b.qs_low[i % 16] >> (2 * (i / 16))) & 3;
+            let hi = (b.qs_hi[i / 8] >> (i % 8)) & 1;
+            let code = i32::from(low | (hi << 2));
+            out.push((code - 4) as f32 * s);
+        }
+    }
+    out.truncate(n);
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use ns_kernels::dot_q4_row_scalar;
+    use ns_kernels::{dot_q3_row, dot_q3_row_scalar, dot_q4_row_scalar, quantize_row_q3};
 
     use super::*;
 
@@ -1896,5 +1949,261 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn q3_dot_matches_dequantized_f64_reference_scalar_and_avx2() {
+        let d = 1024;
+        let mut seed = 7;
+        let w: Vec<f32> = (0..d).map(|_| lcg(&mut seed) * 0.3).collect();
+        let x: Vec<f32> = (0..d).map(|_| lcg(&mut seed)).collect();
+        let blocks = quantize_row_q3(&w);
+        let deq = dequant_row(&blocks, d);
+        let (qx, xs, xb) = quant_x(&x);
+
+        // referência: sum(deq(w) * x_quantizado) em f64
+        let mut reference = 0.0_f64;
+        for (i, &wd) in deq.iter().enumerate() {
+            reference += f64::from(wd) * f64::from(qx[i]) * f64::from(xs[i / 32]);
+        }
+        let scalar = dot_q3_row_scalar(&blocks, &qx, &xs, &xb, 1.0);
+        let fast = dot_q3_row(&blocks, &qx, &xs, &xb, 1.0);
+        println!("ref={reference:.5} scalar={scalar:.5} avx2={fast:.5}");
+        assert!(
+            (f64::from(scalar) - reference).abs() < 2e-3,
+            "scalar vs ref"
+        );
+        assert!((f64::from(fast) - reference).abs() < 2e-3, "avx2 vs ref");
+
+        // erro de quantização dos pesos (relativo ao RMS)
+        let rms = (w.iter().map(|v| v * v).sum::<f32>() / d as f32).sqrt();
+        let err = (w
+            .iter()
+            .zip(&deq)
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f32>()
+            / d as f32)
+            .sqrt();
+        println!(
+            "erro RMS relativo do Q3 (escala = max/3,5): {:.3}",
+            err / rms
+        );
+    }
+
+    #[test]
+    fn q3_bias_variants_are_consistent() {
+        // x_bias do Q4 (8*scale*sum) com bias_scale 0.5 deve dar o mesmo que o x_bias do Q3 (4*...) com 1.0
+        let d = 256;
+        let mut seed = 3;
+        let w: Vec<f32> = (0..d).map(|_| lcg(&mut seed)).collect();
+        let x: Vec<f32> = (0..d).map(|_| lcg(&mut seed)).collect();
+        let blocks = quantize_row_q3(&w);
+        let (qx, xs, xb4) = quant_x(&x);
+        let xb8: Vec<f32> = xb4.iter().map(|b| b * 2.0).collect();
+        let a = dot_q3_row(&blocks, &qx, &xs, &xb4, 1.0);
+        let b = dot_q3_row(&blocks, &qx, &xs, &xb8, 0.5);
+        assert!((a - b).abs() < 1e-4);
+    }
+
+    #[test]
+    fn q3_requires_in_dim_multiple_of_64_or_panics() {
+        // in_dim = 96 (ex.: LoRA): 2 blocos Q3 pedem 128 entradas e 4 escalas; o Q8 de 96 só tem 3 blocos
+        let w = vec![0.1_f32; 96];
+        let blocks = quantize_row_q3(&w);
+        let (qx, xs, xb) = quant_x(&vec![0.5_f32; 96]);
+        let r = std::panic::catch_unwind(|| dot_q3_row(&blocks, &qx, &xs, &xb, 1.0));
+        println!("in_dim=96 -> panic: {}", r.is_err());
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn q3_tiny_blocks_flush_to_zero() {
+        let w = vec![1.0e-7_f32; 64]; // max/3.5 ~ 2.9e-8 < menor subnormal f16 (~6e-8)
+        let blocks = quantize_row_q3(&w);
+        println!("scale_f16 = {:#06x}", blocks[0].scale_f16);
+        assert_eq!(blocks[0].scale_f16, 0);
+    }
+
+    #[test]
+    fn fused_matvec_equals_plain_for_non_dividing_chunks() {
+        let (out, inn) = (1030, 768); // > limiar paralelo; 1030 nao divide por 100
+        for (fmt, m) in mats(out, inn) {
+            let x = input(inn, 1);
+            let mut q = vec![0_i8; inn];
+            let mut plain = vec![0.0_f32; out];
+            m.matvec_into(&x, &mut q, &mut plain);
+
+            let chunk_rows = 100;
+            let n_chunks = out.div_ceil(chunk_rows);
+            let mut partials: Vec<Box<[f32]>> = (0..n_chunks)
+                .map(|_| vec![0.0_f32; chunk_rows].into_boxed_slice())
+                .collect();
+            let mut fused = vec![0.0_f32; out];
+            let filled = m.matvec_fused_chunks(
+                &x,
+                &mut q,
+                &mut fused,
+                chunk_rows,
+                &mut partials,
+                |_, chunk, partial| {
+                    partial[..chunk.len()].copy_from_slice(chunk);
+                },
+            );
+            assert_eq!(filled, n_chunks, "{fmt:?}");
+            assert_eq!(plain, fused, "{fmt:?}: saida diverge");
+            let rebuilt: Vec<f32> = partials
+                .iter()
+                .enumerate()
+                .flat_map(|(i, p)| p[..chunk_rows.min(out - i * chunk_rows)].to_vec())
+                .collect();
+            assert_eq!(plain, rebuilt, "{fmt:?}: parciais divergem");
+        }
+    }
+
+    #[test]
+    fn fused_matvec_all_zero_input_leaves_out_stale() {
+        let (out, inn) = (1030, 768);
+        for (fmt, m) in mats(out, inn) {
+            let x = vec![0.0_f32; inn];
+            let mut q = vec![0_i8; inn];
+            let mut fused = vec![7.0_f32; out];
+            let mut partials: Vec<Box<[f32]>> = (0..out.div_ceil(100))
+                .map(|_| vec![0.0; 100].into_boxed_slice())
+                .collect();
+            let filled =
+                m.matvec_fused_chunks(&x, &mut q, &mut fused, 100, &mut partials, |_, _, _| {});
+            assert_eq!(filled, 0);
+            // contrato: `out` NAO e zerado (diferente de matvec_into)
+            assert!(fused.iter().all(|&v| v == 7.0), "{fmt:?}: out foi alterado");
+        }
+    }
+
+    #[test]
+    fn fused_matmul4_equals_plain_and_handles_mixed_zero_tokens() {
+        let (out, inn) = (1030, 768);
+        for (fmt, m) in mats(out, inn) {
+            let xs = [
+                input(inn, 1),
+                vec![0.0_f32; inn],
+                input(inn, 3),
+                input(inn, 4),
+            ];
+            let xr = [&xs[0][..], &xs[1][..], &xs[2][..], &xs[3][..]];
+            let mut qs = [
+                vec![0_i8; inn],
+                vec![0_i8; inn],
+                vec![0_i8; inn],
+                vec![0_i8; inn],
+            ];
+            let mut plain = [
+                vec![0.0_f32; out],
+                vec![0.0_f32; out],
+                vec![0.0_f32; out],
+                vec![0.0_f32; out],
+            ];
+            {
+                let [q0, q1, q2, q3] = &mut qs;
+                let [p0, p1, p2, p3] = &mut plain;
+                m.matmul4_into(xr, [q0, q1, q2, q3], [p0, p1, p2, p3]);
+            }
+            let chunk_rows = 100;
+            let n_chunks = out.div_ceil(chunk_rows);
+            let mut partials: Vec<[Box<[f32]>; 4]> = (0..n_chunks)
+                .map(|_| std::array::from_fn(|_| vec![0.0_f32; chunk_rows].into_boxed_slice()))
+                .collect();
+            let mut fused = [
+                vec![9.0_f32; out],
+                vec![9.0_f32; out],
+                vec![9.0_f32; out],
+                vec![9.0_f32; out],
+            ];
+            let filled = {
+                let [q0, q1, q2, q3] = &mut qs;
+                let [f0, f1, f2, f3] = &mut fused;
+                m.matmul4_fused_chunks(
+                    xr,
+                    [q0, q1, q2, q3],
+                    [f0, f1, f2, f3],
+                    chunk_rows,
+                    &mut partials,
+                    |_, _, _| {},
+                )
+            };
+            assert_eq!(filled, n_chunks, "{fmt:?}");
+            for k in 0..4 {
+                assert_eq!(plain[k], fused[k], "{fmt:?}: token {k} diverge");
+            }
+            assert!(
+                fused[1].iter().all(|&v| v == 0.0),
+                "{fmt:?}: token nulo deve dar 0"
+            );
+        }
+    }
+
+    #[test]
+    fn spawn_in_scope_equals_plain() {
+        let (out, inn) = (1030, 768);
+        for (fmt, m) in mats(out, inn) {
+            let x = input(inn, 5);
+            let mut q = vec![0_i8; inn];
+            let mut plain = vec![0.0_f32; out];
+            m.matvec_into(&x, &mut q, &mut plain);
+
+            let mut prep = PreparedInput::new(inn);
+            m.prepare_input(&x, &mut prep);
+            let mut spawned = vec![0.0_f32; out];
+            rayon::scope(|s| m.spawn_matvec_in_scope(s, &prep, &mut spawned, 128));
+            assert_eq!(plain, spawned, "{fmt:?}");
+        }
+    }
+
+    #[test]
+    fn prepared_input_from_other_format_gives_wrong_result_silently() {
+        let (out, inn) = (512, 768);
+        let ms = mats(out, inn);
+        let (w8, q4) = (&ms[0].1, &ms[1].1);
+        let x = input(inn, 7);
+        let mut q = vec![0_i8; inn];
+        let mut expected = vec![0.0_f32; out];
+        q4.matvec_into(&x, &mut q, &mut expected);
+
+        let mut prep = PreparedInput::new(inn);
+        w8.prepare_input(&x, &mut prep); // preparado pela matriz W8...
+        let mut wrong = vec![1.0_f32; out];
+        rayon::scope(|s| q4.spawn_matvec_in_scope(s, &prep, &mut wrong, 128)); // ...usado na Q4
+        let max_err = expected
+            .iter()
+            .zip(&wrong)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        println!("erro maximo ao misturar formatos: {max_err}");
+        assert!(max_err > 1e-3, "esperava resultado errado silencioso");
+    }
+
+    #[test]
+    fn serial_equals_parallel() {
+        let (out, inn) = (1030, 768);
+        for (fmt, m) in mats(out, inn) {
+            let x = input(inn, 9);
+            let mut q = vec![0_i8; inn];
+            let (mut a, mut b) = (vec![0.0_f32; out], vec![0.0_f32; out]);
+            m.matvec_into(&x, &mut q, &mut a);
+            m.matvec_serial_into(&x, &mut q, &mut b);
+            assert_eq!(a, b, "{fmt:?}");
+        }
+    }
+
+    #[test]
+    fn infinity_in_input_is_silently_turned_into_zeros() {
+        let mut x = vec![0.5_f32; 64];
+        x[10] = f32::INFINITY;
+        let mut q = vec![1_i8; 64];
+        let scale = quantize_slice_symmetric(&x, &mut q);
+        println!(
+            "escala com Inf no vetor: {scale}, quantizado todo zero: {}",
+            q.iter().all(|&v| v == 0)
+        );
+        assert_eq!(scale, 0.0);
+        assert!(q.iter().all(|&v| v == 0));
     }
 }
