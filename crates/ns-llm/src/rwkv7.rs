@@ -13,13 +13,13 @@ use ns_core::ports::ConstrainedLlm;
 use safetensors::{Dtype, SafeTensors};
 use serde::{Deserialize, Serialize};
 
+use crate::asvd_key::{AsvdKeyPredictor, AsvdKeyScratch};
 use crate::chat::{ChatRng, ChatSamplingConfig, ChatTurnStats, Utf8StreamBuffer, sample_logits};
 use crate::error::LlmError;
 use crate::isa::{Expect, Op, Sym, decode_one, expect};
 use crate::isa_bank::{
     NeuralEntityBank, SlotFilter, extract_prompt_entities, find_entity_token_span,
 };
-use crate::asvd_key::{AsvdKeyPredictor, AsvdKeyScratch};
 use crate::quant::{PreparedInput, QuantFormat, QuantizedMatrix};
 use crate::{SparseMoeFfn, SparseMoeScratch};
 
@@ -431,7 +431,6 @@ impl Rwkv7ChatSession<'_> {
             ffn_sparsity_ratio: Some(self.state.ffn_sparsity_ratio()),
         })
     }
-
 }
 
 #[derive(Debug, Clone)]
@@ -1695,10 +1694,8 @@ impl Rwkv7Llm {
                     policy,
                 )?)
             } else {
-                let u_format = match policy {
-                    QuantChoice::W8 => QuantFormat::W8,
-                    _ => QuantFormat::Q4,
-                };
+                let u_format = QuantFormat::W8;
+
                 let key_predictor = AsvdKeyPredictor::load_optional(
                     &st,
                     &format!("{bp}.cm"),
@@ -2092,7 +2089,8 @@ impl Rwkv7Llm {
                     }
                     let active = active_cols.load(Ordering::Relaxed);
                     let total_bytes = key.weight_bytes() + value.weight_bytes();
-                    let read_bytes = key_read_bytes.saturating_add(active * value.col_stride_bytes());
+                    let read_bytes =
+                        key_read_bytes.saturating_add(active * value.col_stride_bytes());
                     state.total_ffn_cols =
                         state.total_ffn_cols.saturating_add(self.cfg.ffn_dim as u64);
                     state.active_ffn_cols = state.active_ffn_cols.saturating_add(active as u64);
@@ -3081,7 +3079,6 @@ impl Rwkv7Llm {
         Ok(self.tok_trie.decode_str(&lit_tokens))
     }
 
-
     /// Inicia uma sessão de chat contínua com estado recorrente O(1) ancorado em `bos_token_id`.
     /// Se `system_prompt` for fornecido, é absorvido uma única vez no estado inicial.
     ///
@@ -3540,8 +3537,8 @@ mod tests {
             moe_num_experts: 0,
             moe_top_k: 2,
             moe_neuron_top_k: 0,
-        ffn_key_asvd_rank: 0,
-        ffn_key_asvd_top_k: 0,
+            ffn_key_asvd_rank: 0,
+            ffn_key_asvd_top_k: 0,
         };
 
         let mut bufs: Vec<(String, Vec<usize>, Dtype, Vec<u8>)> = Vec::new();
