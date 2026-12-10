@@ -395,6 +395,137 @@ unsafe fn compute_q4_row_range_x4_avx2(
     }
 }
 
+/// Avalia `out_vals[p] = row(rows[p]) · x` para um lote de linhas esparsas (idealmente ordenadas),
+/// checando CPUID uma única vez e aplicando `PREFETCHNTA` na próxima linha selecionada.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_q4_selected_rows(
+    blocks: &[Q4Block],
+    blocks_per_row: usize,
+    rows: &[usize],
+    out_vals: &mut [f32],
+    qx: &[i8],
+    x_scales: &[f32],
+    x_bias: &[f32],
+    in_dim: usize,
+    use_nta: bool,
+) {
+    assert_eq!(rows.len(), out_vals.len());
+    assert!(blocks_per_row >= in_dim.div_ceil(Q4_BLOCK_SIZE));
+    assert!(qx.len() >= in_dim);
+    assert!(x_scales.len() >= blocks_per_row);
+    assert!(x_bias.len() >= blocks_per_row);
+
+    let max_rows = blocks.len() / blocks_per_row.max(1);
+    for &row in rows {
+        assert!(
+            row < max_rows,
+            "selected row {row} out of bounds ({max_rows})"
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+            && std::arch::is_x86_feature_detected!("f16c")
+        {
+            // SAFETY: AVX2, FMA e F16C verificados acima e todos os índices validados.
+            unsafe {
+                compute_q4_selected_rows_avx2(
+                    blocks,
+                    blocks_per_row,
+                    rows,
+                    out_vals,
+                    qx,
+                    x_scales,
+                    x_bias,
+                    in_dim,
+                    use_nta,
+                );
+            }
+            return;
+        }
+    }
+
+    let _ = use_nta;
+    #[cfg(target_arch = "aarch64")]
+    {
+        for (&row, dst) in rows.iter().zip(out_vals.iter_mut()) {
+            let off = row * blocks_per_row;
+            // SAFETY: NEON obrigatório em aarch64 e `row < max_rows` validado acima.
+            *dst = unsafe {
+                dot_q4_row_neon(
+                    blocks.get_unchecked(off..off + blocks_per_row),
+                    qx,
+                    x_scales,
+                    x_bias,
+                    in_dim,
+                )
+            };
+        }
+        return;
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    for (&row, dst) in rows.iter().zip(out_vals.iter_mut()) {
+        let off = row * blocks_per_row;
+        *dst = dot_q4_row_scalar(
+            &blocks[off..off + blocks_per_row],
+            qx,
+            x_scales,
+            x_bias,
+            in_dim,
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma", enable = "f16c")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn compute_q4_selected_rows_avx2(
+    blocks: &[Q4Block],
+    blocks_per_row: usize,
+    rows: &[usize],
+    out_vals: &mut [f32],
+    qx: &[i8],
+    x_scales: &[f32],
+    x_bias: &[f32],
+    in_dim: usize,
+    use_nta: bool,
+) {
+    use std::arch::x86_64::{_MM_HINT_NTA, _mm_prefetch};
+
+    let n_rows = rows.len();
+    let prefetch_bytes = (blocks_per_row * std::mem::size_of::<Q4Block>()).min(256);
+
+    for p in 0..n_rows {
+        if use_nta && p + 1 < n_rows {
+            let next_off = rows[p + 1] * blocks_per_row;
+            // SAFETY: `rows[p + 1] < max_rows` validado em `compute_q4_selected_rows`.
+            unsafe {
+                let next_ptr = blocks.as_ptr().add(next_off).cast::<i8>();
+                let mut byte_off = 0_usize;
+                while byte_off < prefetch_bytes {
+                    _mm_prefetch::<_MM_HINT_NTA>(next_ptr.add(byte_off));
+                    byte_off += 64;
+                }
+            }
+        }
+
+        let off = rows[p] * blocks_per_row;
+        // SAFETY: AVX2, FMA e F16C garantidos por `#[target_feature]` e limites validados.
+        out_vals[p] = unsafe {
+            dot_q4_row_avx2(
+                blocks.get_unchecked(off..off + blocks_per_row),
+                qx,
+                x_scales,
+                x_bias,
+                in_dim,
+            )
+        };
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]

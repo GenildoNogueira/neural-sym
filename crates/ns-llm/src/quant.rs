@@ -1,10 +1,12 @@
 use llguidance::toktrie::TokenId;
 use ns_core::models::QuantChoice;
-use ns_kernels::{
-    Q3Block, Q4Block, compute_q4_row_range, compute_q4_row_range_x4, dot_q4_row, f16_to_f32,
-    f32_to_f16,
-};
+#[cfg(test)]
+use ns_kernels::Q3Block;
 pub use ns_kernels::{Q4_BLOCK_SIZE, active_q4_backend};
+use ns_kernels::{
+    Q4Block, compute_q4_row_range, compute_q4_row_range_x4, compute_q4_selected_rows, dot_q4_row,
+    f16_to_f32, f32_to_f16,
+};
 use rayon::prelude::*;
 use safetensors::{Dtype, SafeTensors};
 
@@ -192,8 +194,8 @@ impl QuantizedMatrix {
             }
 
             let mut scales = Vec::with_capacity(out_dim);
-            for chunk in s_view.data().chunks_exact(4) {
-                scales.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            for &chunk in s_view.data().as_chunks::<4>().0 {
+                scales.push(f32::from_le_bytes(chunk));
             }
 
             match format {
@@ -259,8 +261,8 @@ impl QuantizedMatrix {
             .ok_or_else(|| LlmError::ModelLoad(format!("shape overflow for '{name}'")))?;
 
         let mut weights_f32 = Vec::with_capacity(total);
-        for chunk in view.data().chunks_exact(4) {
-            weights_f32.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        for &chunk in view.data().as_chunks::<4>().0 {
+            weights_f32.push(f32::from_le_bytes(chunk));
         }
 
         Self::from_f32_with_format(&weights_f32, out_dim, in_dim, format)
@@ -366,11 +368,195 @@ impl QuantizedMatrix {
         }
     }
 
+    /// Bytes físicos de uma única linha na RAM (usado para contabilizar leituras esparsas).
+    #[must_use]
+    pub const fn row_stride_bytes(&self) -> usize {
+        match &self.storage {
+            QuantizedStorage::W8 { .. } => self.in_dim + std::mem::size_of::<f32>(),
+            QuantizedStorage::Q4 { blocks_per_row, .. } => {
+                *blocks_per_row * std::mem::size_of::<Q4Block>()
+            }
+        }
+    }
+
+    /// Avalia apenas as linhas com `scores[row] >= threshold` em fatias de `chunk_rows`,
+    /// mantendo ordem crescente na RAM e disparando `on_chunk(cols, pre_acts, partial)`
+    /// dentro da **mesma barreira Rayon**.
+    ///
+    /// Retorna `(used_chunks, total_rows_evaluated)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matvec_selected_fused_chunks<F>(
+        &self,
+        x: &[f32],
+        q_input_scratch: &mut [i8],
+        scores: &[f32],
+        threshold: f32,
+        chunk_rows: usize,
+        partials: &mut [Box<[f32]>],
+        on_chunk: F,
+    ) -> (usize, usize)
+    where
+        F: Fn(&[usize], &[f32], &mut [f32]) + Sync,
+    {
+        const STACK_CAP: usize = 512;
+
+        let chunk_rows = chunk_rows.max(1);
+        let n_chunks = self.out_dim.div_ceil(chunk_rows);
+        debug_assert_eq!(x.len(), self.in_dim);
+        debug_assert_eq!(scores.len(), self.out_dim);
+        debug_assert!(q_input_scratch.len() >= self.in_dim);
+        debug_assert!(partials.len() >= n_chunks);
+
+        let partials = &mut partials[..n_chunks];
+        let in_dim = self.in_dim;
+        let out_dim = self.out_dim;
+        let use_parallel =
+            n_chunks > 1 && out_dim.saturating_mul(in_dim) >= PARALLEL_MATVEC_MIN_MACS;
+        let rows_evaluated = std::sync::atomic::AtomicUsize::new(0);
+
+        match &self.storage {
+            QuantizedStorage::W8 { data, scales } => {
+                let qx = &mut q_input_scratch[..in_dim];
+                let scale_x = quantize_slice_symmetric(x, qx);
+                if scale_x == 0.0 {
+                    return (0, 0);
+                }
+                let qx_ref: &[i8] = qx;
+
+                let run_chunk = |(chunk_idx, partial): (usize, &mut Box<[f32]>)| {
+                    let row0 = chunk_idx * chunk_rows;
+                    let row1 = (row0 + chunk_rows).min(out_dim);
+                    if chunk_rows <= STACK_CAP {
+                        let mut sel_rows = [0_usize; STACK_CAP];
+                        let mut sel_vals = [0.0_f32; STACK_CAP];
+                        let mut len = 0_usize;
+                        for (offset, &sc) in scores[row0..row1].iter().enumerate() {
+                            if sc >= threshold {
+                                let r = row0 + offset;
+                                let start = r * in_dim;
+                                let acc = dot_i8_unrolled(&data[start..start + in_dim], qx_ref);
+                                sel_rows[len] = r;
+                                sel_vals[len] = (acc as f32) * (scales[r] * scale_x);
+                                len += 1;
+                            }
+                        }
+                        rows_evaluated.fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+                        on_chunk(&sel_rows[..len], &sel_vals[..len], partial);
+                    } else {
+                        let mut sel_rows = Vec::with_capacity(row1 - row0);
+                        let mut sel_vals = Vec::with_capacity(row1 - row0);
+                        for (offset, &sc) in scores[row0..row1].iter().enumerate() {
+                            if sc >= threshold {
+                                let r = row0 + offset;
+                                let start = r * in_dim;
+                                let acc = dot_i8_unrolled(&data[start..start + in_dim], qx_ref);
+                                sel_rows.push(r);
+                                sel_vals.push((acc as f32) * (scales[r] * scale_x));
+                            }
+                        }
+                        rows_evaluated
+                            .fetch_add(sel_rows.len(), std::sync::atomic::Ordering::Relaxed);
+                        on_chunk(&sel_rows, &sel_vals, partial);
+                    }
+                };
+
+                if use_parallel {
+                    partials.par_iter_mut().enumerate().for_each(run_chunk);
+                } else {
+                    partials.iter_mut().enumerate().for_each(run_chunk);
+                }
+                (
+                    n_chunks,
+                    rows_evaluated.load(std::sync::atomic::Ordering::Relaxed),
+                )
+            }
+            QuantizedStorage::Q4 {
+                blocks,
+                blocks_per_row,
+            } => {
+                let qx = &mut q_input_scratch[..in_dim];
+                let n_blk = *blocks_per_row;
+                let use_nta = self.weight_bytes() >= NTA_PREFETCH_MIN_BYTES;
+
+                with_quantized_q8_blocks(x, qx, n_blk, |qx_ref, x_scales, x_bias, all_zero| {
+                    if all_zero {
+                        return (0, 0);
+                    }
+
+                    let run_chunk = |(chunk_idx, partial): (usize, &mut Box<[f32]>)| {
+                        let row0 = chunk_idx * chunk_rows;
+                        let row1 = (row0 + chunk_rows).min(out_dim);
+                        if chunk_rows <= STACK_CAP {
+                            let mut sel_rows = [0_usize; STACK_CAP];
+                            let mut sel_vals = [0.0_f32; STACK_CAP];
+                            let mut len = 0_usize;
+                            for (offset, &sc) in scores[row0..row1].iter().enumerate() {
+                                if sc >= threshold {
+                                    sel_rows[len] = row0 + offset;
+                                    len += 1;
+                                }
+                            }
+                            if len > 0 {
+                                compute_q4_selected_rows(
+                                    blocks,
+                                    n_blk,
+                                    &sel_rows[..len],
+                                    &mut sel_vals[..len],
+                                    qx_ref,
+                                    x_scales,
+                                    x_bias,
+                                    in_dim,
+                                    use_nta,
+                                );
+                            }
+                            rows_evaluated.fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+                            on_chunk(&sel_rows[..len], &sel_vals[..len], partial);
+                        } else {
+                            let mut sel_rows = Vec::with_capacity(row1 - row0);
+                            for (offset, &sc) in scores[row0..row1].iter().enumerate() {
+                                if sc >= threshold {
+                                    sel_rows.push(row0 + offset);
+                                }
+                            }
+                            let mut sel_vals = vec![0.0_f32; sel_rows.len()];
+                            if !sel_rows.is_empty() {
+                                compute_q4_selected_rows(
+                                    blocks,
+                                    n_blk,
+                                    &sel_rows,
+                                    &mut sel_vals,
+                                    qx_ref,
+                                    x_scales,
+                                    x_bias,
+                                    in_dim,
+                                    use_nta,
+                                );
+                            }
+                            rows_evaluated
+                                .fetch_add(sel_rows.len(), std::sync::atomic::Ordering::Relaxed);
+                            on_chunk(&sel_rows, &sel_vals, partial);
+                        }
+                    };
+
+                    if use_parallel {
+                        partials.par_iter_mut().enumerate().for_each(run_chunk);
+                    } else {
+                        partials.iter_mut().enumerate().for_each(run_chunk);
+                    }
+                    (
+                        n_chunks,
+                        rows_evaluated.load(std::sync::atomic::Ordering::Relaxed),
+                    )
+                })
+            }
+        }
+    }
+
     /// Calcula `out = W * x` sem alocar no heap (para `in_dim <= 8192`), reutilizando `q_input_scratch`.
     pub fn matvec_into(&self, x: &[f32], q_input_scratch: &mut [i8], out: &mut [f32]) {
-        debug_assert_eq!(x.len(), self.in_dim);
         debug_assert_eq!(out.len(), self.out_dim);
-        debug_assert!(q_input_scratch.len() >= self.in_dim);
+        self.matvec_prefix_into(x, q_input_scratch, out);
+        //debug_assert!(q_input_scratch.len() >= self.in_dim);
 
         match &self.storage {
             QuantizedStorage::W8 { data, scales } => {
@@ -1368,6 +1554,90 @@ impl QuantizedMatrix {
             }
         }
     }
+
+    /// Calcula apenas as `out_prefix.len()` primeiras linhas (`0..n_rows`) da matriz,
+    /// mantendo o mesmo caminho paralelo com `PREFETCHNTA` e zero indireção.
+    pub fn matvec_prefix_into(
+        &self,
+        x: &[f32],
+        q_input_scratch: &mut [i8],
+        out_prefix: &mut [f32],
+    ) {
+        let n_rows = out_prefix.len();
+        debug_assert_eq!(x.len(), self.in_dim);
+        debug_assert!(n_rows <= self.out_dim);
+        debug_assert!(q_input_scratch.len() >= self.in_dim);
+
+        if n_rows == 0 {
+            return;
+        }
+
+        match &self.storage {
+            QuantizedStorage::W8 { data, scales } => {
+                let qx = &mut q_input_scratch[..self.in_dim];
+                let scale_x = quantize_slice_symmetric(x, qx);
+                if scale_x == 0.0 {
+                    out_prefix.fill(0.0);
+                    return;
+                }
+                let qx_ref: &[i8] = qx;
+                let in_dim = self.in_dim;
+                if n_rows.saturating_mul(in_dim) >= PARALLEL_MATVEC_MIN_MACS {
+                    out_prefix
+                        .par_chunks_mut(PARALLEL_ROW_CHUNK)
+                        .enumerate()
+                        .for_each(|(chunk_idx, chunk)| {
+                            let row0 = chunk_idx * PARALLEL_ROW_CHUNK;
+                            for (i, dst) in chunk.iter_mut().enumerate() {
+                                let row = row0 + i;
+                                let start = row * in_dim;
+                                let acc = dot_i8_unrolled(&data[start..start + in_dim], qx_ref);
+                                *dst = (acc as f32) * (scales[row] * scale_x);
+                            }
+                        });
+                } else {
+                    for (row, dst) in out_prefix.iter_mut().enumerate() {
+                        let start = row * in_dim;
+                        let acc = dot_i8_unrolled(&data[start..start + in_dim], qx_ref);
+                        *dst = (acc as f32) * (scales[row] * scale_x);
+                    }
+                }
+            }
+            QuantizedStorage::Q4 {
+                blocks,
+                blocks_per_row,
+            } => {
+                let qx = &mut q_input_scratch[..self.in_dim];
+                let n_blk = *blocks_per_row;
+                let in_dim = self.in_dim;
+                let prefix_bytes = n_rows * n_blk * std::mem::size_of::<Q4Block>();
+                let use_nta = prefix_bytes >= NTA_PREFETCH_MIN_BYTES;
+
+                with_quantized_q8_blocks(x, qx, n_blk, |qx_ref, x_scales, x_bias, all_zero| {
+                    if all_zero {
+                        out_prefix.fill(0.0);
+                        return;
+                    }
+                    if n_rows.saturating_mul(in_dim) >= PARALLEL_MATVEC_MIN_MACS {
+                        out_prefix
+                            .par_chunks_mut(PARALLEL_ROW_CHUNK)
+                            .enumerate()
+                            .for_each(|(chunk_idx, chunk)| {
+                                let row0 = chunk_idx * PARALLEL_ROW_CHUNK;
+                                compute_q4_row_range(
+                                    blocks, n_blk, row0, chunk, qx_ref, x_scales, x_bias, in_dim,
+                                    use_nta,
+                                );
+                            });
+                    } else {
+                        compute_q4_row_range(
+                            blocks, n_blk, 0, out_prefix, qx_ref, x_scales, x_bias, in_dim, use_nta,
+                        );
+                    }
+                });
+            }
+        }
+    }
 }
 
 fn pack_row_q4(row: &[f32], out_blocks: &mut Vec<Q4Block>) {
@@ -1601,18 +1871,21 @@ fn dot_i8_unrolled(a: &[i8], b: &[i8]) -> i32 {
         .sum()
 }
 
+#[cfg(test)]
 fn weights(out: usize, inn: usize) -> Vec<f32> {
     (0..out * inn)
         .map(|i| (((i * 2654435761usize) >> 7) % 255) as f32 / 127.0 - 1.0)
         .collect()
 }
 
+#[cfg(test)]
 fn input(n: usize, seed: usize) -> Vec<f32> {
     (0..n)
         .map(|i| (((i + seed) * 40503) % 200) as f32 / 100.0 - 1.0)
         .collect()
 }
 
+#[cfg(test)]
 fn mats(out: usize, inn: usize) -> Vec<(QuantFormat, QuantizedMatrix)> {
     let w = weights(out, inn);
     [QuantFormat::W8, QuantFormat::Q4]
@@ -1620,12 +1893,14 @@ fn mats(out: usize, inn: usize) -> Vec<(QuantFormat, QuantizedMatrix)> {
         .map(|f| {
             (
                 f,
-                QuantizedMatrix::from_f32_with_format(&w, out, inn, f).unwrap(),
+                QuantizedMatrix::from_f32_with_format(&w, out, inn, f)
+                    .expect("quantize test matrix"),
             )
         })
         .collect()
 }
 
+#[cfg(test)]
 fn lcg(seed: &mut u64) -> f32 {
     *seed = seed
         .wrapping_mul(6364136223846793005)
@@ -1634,6 +1909,7 @@ fn lcg(seed: &mut u64) -> f32 {
 }
 
 /// Quantiza `x` em blocos de 32 (Q8) como o runtime: devolve (qx, x_scales, x_bias4).
+#[cfg(test)]
 fn quant_x(x: &[f32]) -> (Vec<i8>, Vec<f32>, Vec<f32>) {
     let mut qx = vec![0_i8; x.len()];
     let mut scales = Vec::new();
@@ -1653,6 +1929,7 @@ fn quant_x(x: &[f32]) -> (Vec<i8>, Vec<f32>, Vec<f32>) {
     (qx, scales, bias4)
 }
 
+#[cfg(test)]
 fn dequant_row(blocks: &[Q3Block], n: usize) -> Vec<f32> {
     let mut out = Vec::with_capacity(blocks.len() * 64);
     for b in blocks {

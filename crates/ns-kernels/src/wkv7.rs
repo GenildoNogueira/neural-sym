@@ -141,7 +141,7 @@ unsafe fn fast_exp_avx2(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m2
     );
 
     // Redução Cody-Waite: r = xc - n * LN2_HI - n * LN2_LO, |r| <= ln(2)/2
-    let r = _mm256_fnmadd_ps(n, _mm256_set1_ps(0.693_359_375), xc);
+    let r = _mm256_fnmadd_ps(n, _mm256_set1_ps(0.693_359_4), xc);
     let r = _mm256_fnmadd_ps(n, _mm256_set1_ps(-2.121_944_4e-4), r);
 
     let mut p = _mm256_set1_ps(1.0 / 720.0);

@@ -173,6 +173,8 @@ fn build_synthetic_rwkv7_model() -> Result<Rwkv7Llm, Box<dyn std::error::Error>>
         moe_num_experts: 0,
         moe_top_k: 2,
         moe_neuron_top_k: 0,
+        ffn_key_asvd_rank: 0,
+        ffn_key_asvd_top_k: 0,
     };
 
     let vocab_bin = build_synthetic_vocab_bin(cfg.vocab_size);
@@ -515,17 +517,12 @@ fn prefill_chunk4(
     let d = model.config().d_model;
     model.forward_hidden(model.config().bos_token_id, state)?;
 
-    let chunks = prompt_ids.chunks_exact(4);
-    let rem = chunks.remainder();
-    for chunk in chunks {
+    let (chunks, rem) = prompt_ids.as_chunks::<4>();
+    for &chunk in chunks {
         let (s0, rest) = x_outs_buf.split_at_mut(d);
         let (s1, rest) = rest.split_at_mut(d);
         let (s2, s3) = rest.split_at_mut(d);
-        model.forward_hidden_chunk4(
-            [chunk[0], chunk[1], chunk[2], chunk[3]],
-            state,
-            [s0, s1, s2, s3],
-        )?;
+        model.forward_hidden_chunk4(chunk, state, [s0, s1, s2, s3])?;
     }
     for &tok in rem {
         model.forward_hidden(tok, state)?;
