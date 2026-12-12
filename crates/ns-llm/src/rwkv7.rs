@@ -14,15 +14,15 @@ use safetensors::{Dtype, SafeTensors};
 use serde::{Deserialize, Serialize};
 
 use crate::asvd_key::{AsvdKeyPredictor, AsvdKeyScratch};
-use crate::rosa::RosaAutomaton;
-use crate::nsq4::{Nsq4Archive, Nsq4TensorKind, Nsq4Writer, WeightBuf};
 use crate::chat::{ChatRng, ChatSamplingConfig, ChatTurnStats, Utf8StreamBuffer, sample_logits};
 use crate::error::LlmError;
 use crate::isa::{Expect, Op, Sym, decode_one, expect};
 use crate::isa_bank::{
     NeuralEntityBank, SlotFilter, extract_prompt_entities, find_entity_token_span,
 };
+use crate::nsq4::{Nsq4Archive, Nsq4TensorKind, Nsq4Writer, WeightBuf};
 use crate::quant::{PreparedInput, QuantFormat, QuantizedMatrix};
+use crate::rosa::RosaAutomaton;
 use crate::{SparseMoeFfn, SparseMoeScratch};
 
 #[cfg(feature = "profile-stages")]
@@ -475,8 +475,9 @@ impl Rwkv7ChatSession<'_> {
                 if next_id == self.model.cfg.eos_token_id {
                     break;
                 }
-                let tok_u32 = TokenId::try_from(next_id)
-                    .map_err(|_| LlmError::Inference("generated token id exceeds u32".to_owned()))?;
+                let tok_u32 = TokenId::try_from(next_id).map_err(|_| {
+                    LlmError::Inference("generated token id exceeds u32".to_owned())
+                })?;
                 last_match = self.rosa.push(tok_u32);
                 self.total_tokens_seen = self.total_tokens_seen.saturating_add(1);
                 let stopped = emit_token(
@@ -511,10 +512,17 @@ impl Rwkv7ChatSession<'_> {
                 &mut self.state,
                 [&mut x0, &mut x1, &mut x2, &mut x3],
             )?;
-            self.model
-                .project_hidden_chunk4_into([&x0, &x1, &x2, &x3], [&mut l0, &mut l1, &mut l2, &mut l3])?;
+            self.model.project_hidden_chunk4_into(
+                [&x0, &x1, &x2, &x3],
+                [&mut l0, &mut l1, &mut l2, &mut l3],
+            )?;
 
-            let mut logits_arr = [l0.as_mut_slice(), l1.as_mut_slice(), l2.as_mut_slice(), l3.as_mut_slice()];
+            let logits_arr = [
+                l0.as_mut_slice(),
+                l1.as_mut_slice(),
+                l2.as_mut_slice(),
+                l3.as_mut_slice(),
+            ];
             let mut accepted_prefix: Vec<usize> = Vec::with_capacity(4);
             let mut stop_now = false;
             let mut full_accept = true;
@@ -526,8 +534,9 @@ impl Rwkv7ChatSession<'_> {
                     stop_now = true;
                     break;
                 }
-                let pred_u32 = TokenId::try_from(pred)
-                    .map_err(|_| LlmError::Inference("generated token id exceeds u32".to_owned()))?;
+                let pred_u32 = TokenId::try_from(pred).map_err(|_| {
+                    LlmError::Inference("generated token id exceeds u32".to_owned())
+                })?;
                 last_match = self.rosa.push(pred_u32);
                 self.total_tokens_seen = self.total_tokens_seen.saturating_add(1);
                 let hit_stop = emit_token(
@@ -765,7 +774,10 @@ impl EmbeddingTable {
         }
 
         let data = read_f32_boxed(st, "emb.weight", &[vocab_size, d_model])?;
-        Ok(Self::F32 { data: WeightBuf::Owned(data), d_model })
+        Ok(Self::F32 {
+            data: WeightBuf::Owned(data),
+            d_model,
+        })
     }
 
     fn lookup_into(&self, token_id: usize, out: &mut [f32]) -> Result<(), LlmError> {
@@ -1119,7 +1131,13 @@ impl SparseColQuantizedMatrix {
     }
 
     fn write_to_nsq4<'a>(&'a self, name: &str, writer: &mut Nsq4Writer<'a>) {
-        writer.push_sparse_col_w8(name, self.out_dim, self.in_dim, &self.cols_q, &self.col_scales);
+        writer.push_sparse_col_w8(
+            name,
+            self.out_dim,
+            self.in_dim,
+            &self.cols_q,
+            &self.col_scales,
+        );
     }
 
     fn load_from_nsq4(
@@ -1733,11 +1751,7 @@ impl Rwkv7Llm {
     ///
     /// # Errors
     /// Retorna [`LlmError::ModelLoad`] em caso de erro de serialização/I/O ou arquitetura não suportada.
-    pub fn save_nsq4(
-        &self,
-        path: impl AsRef<Path>,
-        vocab_bin: &[u8],
-    ) -> Result<(), LlmError> {
+    pub fn save_nsq4(&self, path: impl AsRef<Path>, vocab_bin: &[u8]) -> Result<(), LlmError> {
         let mut w = Nsq4Writer::new(self.cfg.clone(), vocab_bin);
 
         match &self.emb {
@@ -1767,18 +1781,42 @@ impl Rwkv7Llm {
             w.push_f32(format!("{tm}.x_a"), &block.tm.x_a);
             w.push_f32(format!("{tm}.x_g"), &block.tm.x_g);
 
-            block.tm.receptance.write_to_nsq4(&format!("{tm}.receptance.weight"), &mut w);
-            block.tm.key.write_to_nsq4(&format!("{tm}.key.weight"), &mut w);
-            block.tm.value.write_to_nsq4(&format!("{tm}.value.weight"), &mut w);
-            block.tm.output.write_to_nsq4(&format!("{tm}.output.weight"), &mut w);
+            block
+                .tm
+                .receptance
+                .write_to_nsq4(&format!("{tm}.receptance.weight"), &mut w);
+            block
+                .tm
+                .key
+                .write_to_nsq4(&format!("{tm}.key.weight"), &mut w);
+            block
+                .tm
+                .value
+                .write_to_nsq4(&format!("{tm}.value.weight"), &mut w);
+            block
+                .tm
+                .output
+                .write_to_nsq4(&format!("{tm}.output.weight"), &mut w);
 
             w.push_f32(format!("{tm}.w0"), &block.tm.w0);
-            block.tm.w1.write_to_nsq4(&format!("{tm}.w1.weight"), &mut w);
-            block.tm.w2.write_to_nsq4(&format!("{tm}.w2.weight"), &mut w);
+            block
+                .tm
+                .w1
+                .write_to_nsq4(&format!("{tm}.w1.weight"), &mut w);
+            block
+                .tm
+                .w2
+                .write_to_nsq4(&format!("{tm}.w2.weight"), &mut w);
 
             w.push_f32(format!("{tm}.a0"), &block.tm.a0);
-            block.tm.a1.write_to_nsq4(&format!("{tm}.a1.weight"), &mut w);
-            block.tm.a2.write_to_nsq4(&format!("{tm}.a2.weight"), &mut w);
+            block
+                .tm
+                .a1
+                .write_to_nsq4(&format!("{tm}.a1.weight"), &mut w);
+            block
+                .tm
+                .a2
+                .write_to_nsq4(&format!("{tm}.a2.weight"), &mut w);
 
             if let Some(vr) = &block.tm.v_res {
                 w.push_f32(format!("{tm}.v0"), &vr.v0);
@@ -1786,8 +1824,14 @@ impl Rwkv7Llm {
                 vr.v2.write_to_nsq4(&format!("{tm}.v2.weight"), &mut w);
             }
 
-            block.tm.g1.write_to_nsq4(&format!("{tm}.g1.weight"), &mut w);
-            block.tm.g2.write_to_nsq4(&format!("{tm}.g2.weight"), &mut w);
+            block
+                .tm
+                .g1
+                .write_to_nsq4(&format!("{tm}.g1.weight"), &mut w);
+            block
+                .tm
+                .g2
+                .write_to_nsq4(&format!("{tm}.g2.weight"), &mut w);
 
             w.push_f32(format!("{tm}.k_k"), &block.tm.k_k);
             w.push_f32(format!("{tm}.k_a"), &block.tm.k_a);
@@ -1923,8 +1967,18 @@ impl Rwkv7Llm {
                 let v_lora = archive.entry(&format!("{tm}.v1.weight"))?.out_dim;
                 Some(ValueResidualWeights {
                     v0: archive.load_f32_boxed(&format!("{tm}.v0"), d)?,
-                    v1: QuantizedMatrix::load_from_nsq4(&archive, &format!("{tm}.v1.weight"), v_lora, d)?,
-                    v2: QuantizedMatrix::load_from_nsq4(&archive, &format!("{tm}.v2.weight"), d, v_lora)?,
+                    v1: QuantizedMatrix::load_from_nsq4(
+                        &archive,
+                        &format!("{tm}.v1.weight"),
+                        v_lora,
+                        d,
+                    )?,
+                    v2: QuantizedMatrix::load_from_nsq4(
+                        &archive,
+                        &format!("{tm}.v2.weight"),
+                        d,
+                        v_lora,
+                    )?,
                     lora_dim: v_lora,
                 })
             } else {
@@ -1938,19 +1992,64 @@ impl Rwkv7Llm {
                 x_v: archive.load_f32_boxed(&format!("{tm}.x_v"), d)?,
                 x_a: archive.load_f32_boxed(&format!("{tm}.x_a"), d)?,
                 x_g: archive.load_f32_boxed(&format!("{tm}.x_g"), d)?,
-                receptance: QuantizedMatrix::load_from_nsq4(&archive, &format!("{tm}.receptance.weight"), d, d)?,
+                receptance: QuantizedMatrix::load_from_nsq4(
+                    &archive,
+                    &format!("{tm}.receptance.weight"),
+                    d,
+                    d,
+                )?,
                 key: QuantizedMatrix::load_from_nsq4(&archive, &format!("{tm}.key.weight"), d, d)?,
-                value: QuantizedMatrix::load_from_nsq4(&archive, &format!("{tm}.value.weight"), d, d)?,
-                output: QuantizedMatrix::load_from_nsq4(&archive, &format!("{tm}.output.weight"), d, d)?,
+                value: QuantizedMatrix::load_from_nsq4(
+                    &archive,
+                    &format!("{tm}.value.weight"),
+                    d,
+                    d,
+                )?,
+                output: QuantizedMatrix::load_from_nsq4(
+                    &archive,
+                    &format!("{tm}.output.weight"),
+                    d,
+                    d,
+                )?,
                 w0: archive.load_f32_boxed(&format!("{tm}.w0"), d)?,
-                w1: QuantizedMatrix::load_from_nsq4(&archive, &format!("{tm}.w1.weight"), w_lora, d)?,
-                w2: QuantizedMatrix::load_from_nsq4(&archive, &format!("{tm}.w2.weight"), d, w_lora)?,
+                w1: QuantizedMatrix::load_from_nsq4(
+                    &archive,
+                    &format!("{tm}.w1.weight"),
+                    w_lora,
+                    d,
+                )?,
+                w2: QuantizedMatrix::load_from_nsq4(
+                    &archive,
+                    &format!("{tm}.w2.weight"),
+                    d,
+                    w_lora,
+                )?,
                 a0: archive.load_f32_boxed(&format!("{tm}.a0"), d)?,
-                a1: QuantizedMatrix::load_from_nsq4(&archive, &format!("{tm}.a1.weight"), a_lora, d)?,
-                a2: QuantizedMatrix::load_from_nsq4(&archive, &format!("{tm}.a2.weight"), d, a_lora)?,
+                a1: QuantizedMatrix::load_from_nsq4(
+                    &archive,
+                    &format!("{tm}.a1.weight"),
+                    a_lora,
+                    d,
+                )?,
+                a2: QuantizedMatrix::load_from_nsq4(
+                    &archive,
+                    &format!("{tm}.a2.weight"),
+                    d,
+                    a_lora,
+                )?,
                 v_res,
-                g1: QuantizedMatrix::load_from_nsq4(&archive, &format!("{tm}.g1.weight"), g_lora, d)?,
-                g2: QuantizedMatrix::load_from_nsq4(&archive, &format!("{tm}.g2.weight"), d, g_lora)?,
+                g1: QuantizedMatrix::load_from_nsq4(
+                    &archive,
+                    &format!("{tm}.g1.weight"),
+                    g_lora,
+                    d,
+                )?,
+                g2: QuantizedMatrix::load_from_nsq4(
+                    &archive,
+                    &format!("{tm}.g2.weight"),
+                    d,
+                    g_lora,
+                )?,
                 k_k: archive.load_f32_boxed(&format!("{tm}.k_k"), d)?,
                 k_a: archive.load_f32_boxed(&format!("{tm}.k_a"), d)?,
                 r_k: archive.load_f32_boxed(&format!("{tm}.r_k"), d)?,
@@ -1977,8 +2076,18 @@ impl Rwkv7Llm {
             let cm_weights = Rwkv7ChannelMixingWeights {
                 x_k: archive.load_f32_boxed(&format!("{cm}.x_k"), d)?,
                 ffn: ChannelMixingFfn::Dense {
-                    key: QuantizedMatrix::load_from_nsq4(&archive, &format!("{cm}.key.weight"), ffn, d)?,
-                    value: SparseColQuantizedMatrix::load_from_nsq4(&archive, &format!("{cm}.value.weight"), d, ffn)?,
+                    key: QuantizedMatrix::load_from_nsq4(
+                        &archive,
+                        &format!("{cm}.key.weight"),
+                        ffn,
+                        d,
+                    )?,
+                    value: SparseColQuantizedMatrix::load_from_nsq4(
+                        &archive,
+                        &format!("{cm}.value.weight"),
+                        d,
+                        ffn,
+                    )?,
                     key_predictor,
                 },
             };
@@ -3676,9 +3785,7 @@ impl Rwkv7Llm {
         let d = self.cfg.d_model;
         let v = self.cfg.vocab_size;
         if hiddens.iter().any(|h| h.len() != d) {
-            return Err(LlmError::InvalidConfig(
-                "hidden length must match d_model",
-            ));
+            return Err(LlmError::InvalidConfig("hidden length must match d_model"));
         }
         if out_logits.iter().any(|o| o.len() != v) {
             return Err(LlmError::InvalidConfig(

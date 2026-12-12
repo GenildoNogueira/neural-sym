@@ -389,18 +389,6 @@ impl Default for RosaLogitBiasConfig {
 }
 
 impl RosaLogitBiasConfig {
-    /// Calcula o delta de logit para um dado `match_len`.
-    #[inline]
-    #[must_use]
-    pub fn bias_for_match_len(&self, match_len: usize) -> f32 {
-        if match_len < self.min_match_len {
-            return 0.0;
-        }
-        let extra = match_len.saturating_sub(self.min_match_len);
-        let extra_f32 = f32::from(u16::try_from(extra).unwrap_or(u16::MAX));
-        (self.base_bias + extra_f32 * self.per_extra_token).min(self.max_bias)
-    }
-
     /// Aplica o viés ROSA diretamente sobre `logits` e devolve o delta efetivamente somado.
     #[inline]
     pub fn apply_to_logits(&self, m: Option<RosaMatch>, logits: &mut [f32]) -> f32 {
