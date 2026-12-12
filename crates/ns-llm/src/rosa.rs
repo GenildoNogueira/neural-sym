@@ -293,11 +293,12 @@ impl RosaAutomaton {
         last
     }
 
-    /// Propõe até `out.len()` tokens de rascunho contíguos a partir da melhor ocorrência histórica
-    /// (`x[end_pos + 1 .. end_pos + 1 + k]`), sem mutar o autômato.
+    /// Propõe até `out.len()` tokens contíguos da ocorrência histórica.
     ///
-    /// Ideal para alimentar `forward_hidden_chunk4` (`[tok_atual, d0, d1, d2]`) quando
-    /// `match_len >= min_match_len`.
+    /// `min_match_len` é o comprimento mínimo necessário para aceitar
+    /// o casamento. A quantidade de tokens retornados é limitada por `out.len()`.
+    ///
+    /// Não modifica o autômato.
     #[must_use]
     pub fn propose_draft(
         &self,
@@ -308,13 +309,56 @@ impl RosaAutomaton {
         let Some(m) = last_match else {
             return 0;
         };
-        if m.match_len < min_match_len || out.is_empty() {
+
+        if out.is_empty() || m.match_len < min_match_len || m.match_len == 0 {
             return 0;
         }
-        let start = m.end_pos + 1;
-        let available = self.tokens.len().saturating_sub(start);
+
+        let history_len = self.tokens.len();
+
+        // A ocorrência histórica precisa terminar dentro do histórico.
+        if m.end_pos >= history_len {
+            return 0;
+        }
+
+        // A ocorrência precisa ter comprimento possível dentro do histórico.
+        let Some(history_start) = m
+            .end_pos
+            .checked_add(1)
+            .and_then(|end| end.checked_sub(m.match_len))
+        else {
+            return 0;
+        };
+
+        let current_start = history_len.saturating_sub(m.match_len);
+
+        // O casamento precisa terminar na posição atual do histórico.
+        if m.match_len > history_len {
+            return 0;
+        }
+
+        let historical_end = m.end_pos + 1;
+
+        // O token de continuação precisa existir.
+        if historical_end >= history_len {
+            return 0;
+        }
+
+        // Confere se o trecho histórico realmente corresponde ao sufixo atual.
+        if self.tokens[history_start..historical_end] != self.tokens[current_start..history_len] {
+            return 0;
+        }
+
+        // Confere se o token registrado no resultado é o token histórico real.
+        if self.tokens[historical_end] != m.token {
+            return 0;
+        }
+
+        let available = history_len - historical_end;
         let count = available.min(out.len());
-        out[..count].copy_from_slice(&self.tokens[start..start + count]);
+
+        out[..count].copy_from_slice(&self.tokens[historical_end..historical_end + count]);
+
         count
     }
 }
@@ -363,17 +407,49 @@ impl RosaLogitBiasConfig {
         let Some(m) = m else {
             return 0.0;
         };
+
         let bias = self.bias_for_match_len(m.match_len);
-        if bias <= 0.0 {
+
+        if bias <= 0.0 || !bias.is_finite() {
             return 0.0;
         }
+
         if let Ok(idx) = usize::try_from(m.token)
             && let Some(slot) = logits.get_mut(idx)
         {
             *slot += bias;
             return bias;
         }
+
         0.0
+    }
+
+    /// Verifica se a configuração contém somente valores numéricos válidos.
+    #[inline]
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.base_bias.is_finite()
+            && self.per_extra_token.is_finite()
+            && self.max_bias.is_finite()
+            && self.base_bias >= 0.0
+            && self.per_extra_token >= 0.0
+            && self.max_bias >= 0.0
+    }
+
+    /// Calcula o delta de logit para um dado `match_len`.
+    #[inline]
+    #[must_use]
+    pub fn bias_for_match_len(&self, match_len: usize) -> f32 {
+        if !self.is_valid() || match_len < self.min_match_len {
+            return 0.0;
+        }
+
+        let extra = match_len.saturating_sub(self.min_match_len);
+
+        // Não limita artificialmente o comprimento a u16.
+        let extra_f32 = extra as f32;
+
+        (self.base_bias + extra_f32 * self.per_extra_token).min(self.max_bias)
     }
 }
 
@@ -684,7 +760,7 @@ mod tests {
     }
 
     #[test]
-    fn draft_respects_requested_limit() {
+    fn draft_respects_match_threshold_and_output_limit() {
         let mut rosa = RosaAutomaton::new();
 
         let needle = [100_u32, 101, 102, 103, 9001, 9002, 9003];
@@ -694,16 +770,24 @@ mod tests {
 
         let mut draft = [0_u32; 3];
 
-        assert_eq!(rosa.propose_draft(m, 0, &mut draft), 0);
+        // Match de comprimento 4: limiar 5 deve rejeitar.
+        assert_eq!(rosa.propose_draft(m, 5, &mut draft), 0);
 
-        assert_eq!(rosa.propose_draft(m, 1, &mut draft), 1);
-        assert_eq!(draft[0], 9001);
-
-        assert_eq!(rosa.propose_draft(m, 2, &mut draft), 2);
-        assert_eq!(&draft[..2], &[9001, 9002]);
-
-        assert_eq!(rosa.propose_draft(m, 3, &mut draft), 3);
+        // Limiar 4: os três tokens disponíveis cabem no buffer.
+        assert_eq!(rosa.propose_draft(m, 4, &mut draft), 3);
         assert_eq!(draft, [9001, 9002, 9003]);
+
+        // Limiar 3 também aceita o mesmo casamento.
+        assert_eq!(rosa.propose_draft(m, 3, &mut draft), 3);
+
+        // Buffer menor limita a quantidade de tokens.
+        let mut short_draft = [0_u32; 1];
+        assert_eq!(rosa.propose_draft(m, 4, &mut short_draft), 1);
+        assert_eq!(short_draft, [9001]);
+
+        // Buffer vazio nunca produz proposta.
+        let mut empty: [u32; 0] = [];
+        assert_eq!(rosa.propose_draft(m, 0, &mut empty), 0);
     }
 
     #[test]
@@ -746,6 +830,87 @@ mod tests {
                     "high entropy divergence: len={len}, idx={i}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn propose_draft_rejects_invalid_match() {
+        let mut rosa = RosaAutomaton::new();
+        rosa.extend_tokens(&[10, 20, 30, 10, 20, 30, 40]);
+
+        let mut draft = [0_u32; 3];
+
+        let invalid_end = RosaMatch {
+            token: 40,
+            match_len: 2,
+            end_pos: usize::MAX,
+        };
+
+        assert_eq!(rosa.propose_draft(Some(invalid_end), 1, &mut draft), 0);
+
+        let invalid_length = RosaMatch {
+            token: 40,
+            match_len: usize::MAX,
+            end_pos: 2,
+        };
+
+        assert_eq!(rosa.propose_draft(Some(invalid_length), 1, &mut draft), 0);
+
+        let invalid_token = RosaMatch {
+            token: 999,
+            match_len: 3,
+            end_pos: 2,
+        };
+
+        assert_eq!(rosa.propose_draft(Some(invalid_token), 1, &mut draft), 0);
+    }
+
+    #[test]
+    fn logit_bias_handles_match_len_above_u16() {
+        let cfg = RosaLogitBiasConfig {
+            min_match_len: 1,
+            base_bias: 0.0,
+            per_extra_token: 0.0001,
+            max_bias: 100.0,
+        };
+
+        let bias = cfg.bias_for_match_len(100_001);
+
+        assert!((bias - 10.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn logit_bias_rejects_invalid_configuration() {
+        let invalid_configs = [
+            RosaLogitBiasConfig {
+                min_match_len: 3,
+                base_bias: f32::NAN,
+                per_extra_token: 1.0,
+                max_bias: 8.0,
+            },
+            RosaLogitBiasConfig {
+                min_match_len: 3,
+                base_bias: 2.0,
+                per_extra_token: f32::INFINITY,
+                max_bias: 8.0,
+            },
+            RosaLogitBiasConfig {
+                min_match_len: 3,
+                base_bias: -1.0,
+                per_extra_token: 1.0,
+                max_bias: 8.0,
+            },
+            RosaLogitBiasConfig {
+                min_match_len: 3,
+                base_bias: 2.0,
+                per_extra_token: 1.0,
+                max_bias: -8.0,
+            },
+        ];
+
+        for cfg in invalid_configs {
+            assert!(!cfg.is_valid());
+            assert_eq!(cfg.bias_for_match_len(10), 0.0);
         }
     }
 }
