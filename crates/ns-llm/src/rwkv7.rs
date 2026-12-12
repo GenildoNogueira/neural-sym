@@ -186,7 +186,9 @@ const CTL_LIT_CLOSE: usize = 2;
 const MAX_ISA_REFLIST_ITEMS: usize = 16;
 /// Prefixo oficial do RWKV-7 G1 para pular o raciocínio (`<think></think`, sem fechar o `>`).
 /// Confira em `RWKV7-G1x-templates.txt` do model card se trocar de checkpoint.
-const NO_THINK_SUFFIX: &str = " <think></think";
+const NO_THINK_SUFFIX: &str = " <think>\n</think>";
+const THINK_SUFFIX: &str = " <think";
+const STOP_TURN_MARKER: &str = "\n\nUser:";
 const TM_SCOPE_CHUNK_ROWS: usize = 256;
 
 fn default_arch() -> String {
@@ -354,10 +356,10 @@ impl Rwkv7ChatSession<'_> {
         F: FnMut(&str),
     {
         let cleaned = user_message.trim().replace("\r\n", "\n");
-        let think_suffix = if self.no_think { NO_THINK_SUFFIX } else { "" };
+        let think_suffix = if self.no_think { NO_THINK_SUFFIX } else { THINK_SUFFIX };
         // O `\n\n` que encerrou o turno anterior já foi alimentado no estado: não repetir.
         let turn_prefix = if self.turn_count == 0 || self.ends_with_blank_line {
-            format!("User: {cleaned}\n\nAssistant:")
+            format!("User: {cleaned}\n\nAssistant:{think_suffix}")
         } else {
             format!("\n\nUser: {cleaned}\n\nAssistant:{think_suffix}")
         };
@@ -415,6 +417,8 @@ impl Rwkv7ChatSession<'_> {
         let mut recent: VecDeque<usize> = VecDeque::with_capacity(64);
         let mut utf8_buf = Utf8StreamBuffer::default();
         let mut reply_accum = String::with_capacity(256);
+        let mut emitted_len = 0_usize;
+        let mut stopped_on_marker = false;
         let mut generated_tokens = 0_usize;
         let max_new = sampling.max_new_tokens.max(1);
 
@@ -424,13 +428,15 @@ impl Rwkv7ChatSession<'_> {
         let mut l3 = vec![0.0_f32; v];
         let mut draft = [0_u32; 3];
 
-        // Helper inline para emitir um token aceito e sinalizar parada por `\n\n`.
+        // Emite tokens em streaming segurando apenas o tamanho de `STOP_TURN_MARKER`
+        // para permitir respostas multi-parágrafo (com `\n\n`) sem vazar `\n\nUser:`.
         let mut emit_token = |next_id: usize,
                               recent: &mut VecDeque<usize>,
                               utf8_buf: &mut Utf8StreamBuffer,
                               reply_accum: &mut String,
+                              emitted_len: &mut usize,
                               generated_tokens: &mut usize,
-                              ends_with_blank_line: &mut bool|
+                              stopped_on_marker: &mut bool|
          -> Result<bool, LlmError> {
             if recent.len() >= 64 {
                 recent.pop_front();
@@ -442,16 +448,23 @@ impl Rwkv7ChatSession<'_> {
                 .map_err(|_| LlmError::Inference("generated token id exceeds u32".to_owned()))?;
             let piece = utf8_buf.push_bytes(self.model.tok_trie.token(tok_u32));
             if !piece.is_empty() {
-                let prev_len = reply_accum.len();
                 reply_accum.push_str(&piece);
-                if let Some(stop_pos) = reply_accum.find("\n\n") {
-                    if stop_pos > prev_len {
-                        on_chunk(&reply_accum[prev_len..stop_pos]);
+                if let Some(stop_pos) = reply_accum.find(STOP_TURN_MARKER) {
+                    if stop_pos > *emitted_len {
+                        on_chunk(&reply_accum[*emitted_len..stop_pos]);
+                        *emitted_len = stop_pos;
                     }
-                    *ends_with_blank_line = true;
+                    *stopped_on_marker = true;
                     return Ok(true);
                 }
-                on_chunk(&piece);
+                let mut safe_end = reply_accum.len().saturating_sub(STOP_TURN_MARKER.len());
+                while safe_end > *emitted_len && !reply_accum.is_char_boundary(safe_end) {
+                    safe_end -= 1;
+                }
+                if safe_end > *emitted_len {
+                    on_chunk(&reply_accum[*emitted_len..safe_end]);
+                    *emitted_len = safe_end;
+                }
             }
             Ok(false)
         };
@@ -485,8 +498,9 @@ impl Rwkv7ChatSession<'_> {
                     &mut recent,
                     &mut utf8_buf,
                     &mut reply_accum,
+                    &mut emitted_len,
                     &mut generated_tokens,
-                    &mut self.ends_with_blank_line,
+                    &mut stopped_on_marker,
                 )?;
                 pending_tok = Some(next_id);
                 if stopped {
@@ -544,8 +558,9 @@ impl Rwkv7ChatSession<'_> {
                     &mut recent,
                     &mut utf8_buf,
                     &mut reply_accum,
+                    &mut emitted_len,
                     &mut generated_tokens,
-                    &mut self.ends_with_blank_line,
+                    &mut stopped_on_marker,
                 )?;
                 accepted_prefix.push(pred);
 
@@ -588,8 +603,16 @@ impl Rwkv7ChatSession<'_> {
         }
 
         let tail = utf8_buf.flush_lossy();
-        if !tail.is_empty() && !reply_accum.contains("\n\n") {
-            on_chunk(&tail);
+        if !stopped_on_marker {
+            if !tail.is_empty() {
+                reply_accum.push_str(&tail);
+            }
+            let safe_end = reply_accum
+                .find(STOP_TURN_MARKER)
+                .unwrap_or(reply_accum.len());
+            if safe_end > emitted_len {
+                on_chunk(&reply_accum[emitted_len..safe_end]);
+            }
         }
 
         self.turn_count = self.turn_count.saturating_add(1);

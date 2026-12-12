@@ -310,18 +310,16 @@ impl RosaAutomaton {
             return 0;
         };
 
-        if out.is_empty() || m.match_len < min_match_len || m.match_len == 0 {
+        if out.is_empty() || m.match_len == 0 || m.match_len < min_match_len {
             return 0;
         }
 
         let history_len = self.tokens.len();
 
-        // A ocorrência histórica precisa terminar dentro do histórico.
-        if m.end_pos >= history_len {
+        if m.end_pos >= history_len || m.match_len > history_len {
             return 0;
         }
 
-        // A ocorrência precisa ter comprimento possível dentro do histórico.
         let Some(history_start) = m
             .end_pos
             .checked_add(1)
@@ -330,31 +328,26 @@ impl RosaAutomaton {
             return 0;
         };
 
-        let current_start = history_len.saturating_sub(m.match_len);
-
-        // O casamento precisa terminar na posição atual do histórico.
-        if m.match_len > history_len {
-            return 0;
-        }
-
         let historical_end = m.end_pos + 1;
+        let current_start = history_len - m.match_len;
 
-        // O token de continuação precisa existir.
-        if historical_end >= history_len {
+        // A ocorrência anterior precisa ser diferente do sufixo atual.
+        if historical_end >= current_start {
             return 0;
         }
 
-        // Confere se o trecho histórico realmente corresponde ao sufixo atual.
+        // Confere a correspondência entre o trecho anterior e o atual.
         if self.tokens[history_start..historical_end] != self.tokens[current_start..history_len] {
             return 0;
         }
 
-        // Confere se o token registrado no resultado é o token histórico real.
+        // Confere o primeiro token da continuação.
         if self.tokens[historical_end] != m.token {
             return 0;
         }
 
-        let available = history_len - historical_end;
+        // A proposta termina no final do histórico disponível.
+        let available = current_start - historical_end;
         let count = available.min(out.len());
 
         out[..count].copy_from_slice(&self.tokens[historical_end..historical_end + count]);
@@ -783,11 +776,9 @@ mod tests {
         let mut rosa = RosaAutomaton::new();
 
         rosa.extend_tokens(&[10, 20, 30, 40, 9001, 9002]);
-
         let m = rosa.extend_tokens(&[10, 20, 30, 40]);
 
         let mut draft = [0_u32; 3];
-
         let n = rosa.propose_draft(m, 3, &mut draft);
 
         assert_eq!(n, 2);
