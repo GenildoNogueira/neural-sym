@@ -513,4 +513,239 @@ mod tests {
         assert_eq!(rosa.push(1), None);
         assert_eq!(rosa.push(2), None);
     }
+
+    #[test]
+    fn exhaustive_binary_sequences_match_bruteforce() {
+        // Testa todas as sequências binárias de comprimento 1 até 12.
+        for len in 1_usize..=12 {
+            let total = 1_usize << len;
+
+            for mask in 0..total {
+                let seq: Vec<u32> = (0..len).map(|i| ((mask >> i) & 1) as u32).collect();
+
+                let expected = rosa_bruteforce(&seq);
+                let mut rosa = RosaAutomaton::with_capacity(len);
+
+                for (idx, &tok) in seq.iter().enumerate() {
+                    let got = rosa.push(tok);
+
+                    assert_eq!(
+                        got, expected[idx],
+                        "binary divergence: len={len}, mask={mask}, idx={idx}, seq={seq:?}"
+                    );
+                }
+
+                assert!(rosa.state_count() <= 2 * len + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn constant_sequences_match_bruteforce() {
+        for token in [0_u32, 1, 7, u32::MAX] {
+            for len in 1_usize..=128 {
+                let seq = vec![token; len];
+                let expected = rosa_bruteforce(&seq);
+                let mut rosa = RosaAutomaton::with_capacity(len);
+
+                for (i, &t) in seq.iter().enumerate() {
+                    assert_eq!(
+                        rosa.push(t),
+                        expected[i],
+                        "constant sequence divergence: token={token}, len={len}, i={i}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn periodic_sequences_match_bruteforce() {
+        let patterns: &[&[u32]] = &[
+            &[1, 2],
+            &[1, 2, 3],
+            &[1, 1, 2],
+            &[1, 2, 1, 3],
+            &[0, 1, 0, 2, 0],
+        ];
+
+        for pattern in patterns {
+            for len in 1_usize..=100 {
+                let seq: Vec<u32> = (0..len).map(|i| pattern[i % pattern.len()]).collect();
+
+                let expected = rosa_bruteforce(&seq);
+                let mut rosa = RosaAutomaton::with_capacity(len);
+
+                for (i, &t) in seq.iter().enumerate() {
+                    assert_eq!(
+                        rosa.push(t),
+                        expected[i],
+                        "periodic divergence: pattern={pattern:?}, len={len}, i={i}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_suffixes_match_bruteforce() {
+        let sequences: &[&[u32]] = &[
+            &[1, 2, 1, 2, 1, 2, 1, 2],
+            &[1, 2, 3, 1, 2, 3, 1, 2, 3],
+            &[1, 1, 1, 2, 1, 1, 1, 2, 1],
+            &[1, 2, 1, 3, 1, 2, 1, 3, 1, 2],
+            &[4, 5, 4, 5, 4, 6, 4, 5, 4, 5],
+        ];
+
+        for seq in sequences {
+            let expected = rosa_bruteforce(seq);
+            let mut rosa = RosaAutomaton::with_capacity(seq.len());
+
+            for (i, &t) in seq.iter().enumerate() {
+                assert_eq!(
+                    rosa.push(t),
+                    expected[i],
+                    "overlapping match divergence: seq={seq:?}, i={i}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_occurrences_choose_most_recent_position_on_tie() {
+        let seq = [10_u32, 20, 30, 99, 10, 20, 30, 88, 10, 20, 30];
+
+        let mut rosa = RosaAutomaton::new();
+
+        for &t in &seq[..seq.len() - 1] {
+            rosa.push(t);
+        }
+
+        let got = rosa.push(seq[seq.len() - 1]);
+
+        assert_eq!(
+            got,
+            Some(RosaMatch {
+                token: 88,
+                match_len: 3,
+                end_pos: 6,
+            })
+        );
+    }
+
+    #[test]
+    fn single_token_match_is_detected() {
+        let seq = [10_u32, 20, 30, 40, 20, 50];
+
+        let expected = rosa_bruteforce(&seq);
+        let mut rosa = RosaAutomaton::new();
+
+        for (i, &t) in seq.iter().enumerate() {
+            assert_eq!(
+                rosa.push(t),
+                expected[i],
+                "single-token match divergence at {i}"
+            );
+        }
+
+        assert_eq!(
+            expected[4],
+            Some(RosaMatch {
+                token: 30,
+                match_len: 1,
+                end_pos: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn extend_tokens_matches_incremental_push() {
+        let sequences: &[&[u32]] = &[
+            &[1, 2, 3, 1, 2, 3, 4],
+            &[1, 1, 1, 1, 1, 2],
+            &[1, 2, 1, 3, 1, 2, 1],
+            &[5, 4, 3, 2, 1],
+        ];
+
+        for seq in sequences {
+            let mut incremental = RosaAutomaton::new();
+            let mut extended = RosaAutomaton::new();
+
+            let mut last = None;
+
+            for &token in *seq {
+                last = incremental.push(token);
+            }
+
+            let got = extended.extend_tokens(seq);
+
+            assert_eq!(got, last, "extend_tokens differs from push: seq={seq:?}");
+        }
+    }
+
+    #[test]
+    fn draft_respects_requested_limit() {
+        let mut rosa = RosaAutomaton::new();
+
+        let needle = [100_u32, 101, 102, 103, 9001, 9002, 9003];
+        rosa.extend_tokens(&needle);
+
+        let m = rosa.extend_tokens(&[100, 101, 102, 103]);
+
+        let mut draft = [0_u32; 3];
+
+        assert_eq!(rosa.propose_draft(m, 0, &mut draft), 0);
+
+        assert_eq!(rosa.propose_draft(m, 1, &mut draft), 1);
+        assert_eq!(draft[0], 9001);
+
+        assert_eq!(rosa.propose_draft(m, 2, &mut draft), 2);
+        assert_eq!(&draft[..2], &[9001, 9002]);
+
+        assert_eq!(rosa.propose_draft(m, 3, &mut draft), 3);
+        assert_eq!(draft, [9001, 9002, 9003]);
+    }
+
+    #[test]
+    fn draft_is_truncated_at_history_end() {
+        let mut rosa = RosaAutomaton::new();
+
+        rosa.extend_tokens(&[10, 20, 30, 40, 9001, 9002]);
+
+        let m = rosa.extend_tokens(&[10, 20, 30, 40]);
+
+        let mut draft = [0_u32; 3];
+
+        let n = rosa.propose_draft(m, 3, &mut draft);
+
+        assert_eq!(n, 2);
+        assert_eq!(&draft[..2], &[9001, 9002]);
+    }
+
+    #[test]
+    fn high_entropy_sequences_match_bruteforce() {
+        let mut seed = 0xD1B5_4A32_D192_ED03_u64;
+
+        for len in [128_usize, 256, 512, 1024] {
+            let mut seq = Vec::with_capacity(len);
+
+            for _ in 0..len {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seq.push((seed >> 32) as u32);
+            }
+
+            let expected = rosa_bruteforce(&seq);
+            let mut rosa = RosaAutomaton::with_capacity(len);
+
+            for (i, &t) in seq.iter().enumerate() {
+                assert_eq!(
+                    rosa.push(t),
+                    expected[i],
+                    "high entropy divergence: len={len}, idx={i}"
+                );
+            }
+        }
+    }
 }

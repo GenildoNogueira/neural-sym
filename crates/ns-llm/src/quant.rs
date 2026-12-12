@@ -98,18 +98,55 @@ pub struct PreparedInput {
     q4_scales: Box<[f32]>,
     q4_bias: Box<[f32]>,
     all_zero: bool,
+    prepared_format: Option<QuantFormat>,
+    prepared_in_dim: usize,
 }
 
 impl PreparedInput {
     #[must_use]
     pub fn new(max_in_dim: usize) -> Self {
         let max_blocks = max_in_dim.div_ceil(Q4_BLOCK_SIZE).max(1);
+
         Self {
             q_data: vec![0_i8; max_in_dim].into_boxed_slice(),
             w8_scale: 0.0,
             q4_scales: vec![0.0_f32; max_blocks].into_boxed_slice(),
             q4_bias: vec![0.0_f32; max_blocks].into_boxed_slice(),
             all_zero: true,
+            prepared_format: None,
+            prepared_in_dim: 0,
+        }
+    }
+
+    fn validate_for(&self, format: QuantFormat, in_dim: usize) {
+        assert_eq!(
+            self.prepared_format,
+            Some(format),
+            "PreparedInput format mismatch"
+        );
+
+        assert_eq!(
+            self.prepared_in_dim, in_dim,
+            "PreparedInput dimension mismatch"
+        );
+
+        assert!(
+            self.q_data.len() >= in_dim,
+            "PreparedInput q_data too small"
+        );
+
+        if format == QuantFormat::Q4 {
+            let n_blk = in_dim.div_ceil(Q4_BLOCK_SIZE);
+
+            assert!(
+                self.q4_scales.len() >= n_blk,
+                "PreparedInput q4_scales too small"
+            );
+
+            assert!(
+                self.q4_bias.len() >= n_blk,
+                "PreparedInput q4_bias too small"
+            );
         }
     }
 }
@@ -1276,8 +1313,12 @@ impl QuantizedMatrix {
     /// Pré-quantiza `x` em `prep` conforme o formato interno da matriz (`W8` ou `Q4`).
     pub fn prepare_input(&self, x: &[f32], prep: &mut PreparedInput) {
         let in_dim = self.in_dim;
-        debug_assert_eq!(x.len(), in_dim);
-        debug_assert!(prep.q_data.len() >= in_dim);
+
+        assert_eq!(x.len(), in_dim, "prepare_input: input dimension mismatch");
+        assert!(
+            prep.q_data.len() >= in_dim,
+            "prepare_input: q_data too small"
+        );
 
         match &self.storage {
             QuantizedStorage::W8 { .. } => {
@@ -1287,8 +1328,10 @@ impl QuantizedMatrix {
             }
             QuantizedStorage::Q4 { blocks_per_row, .. } => {
                 let n_blk = *blocks_per_row;
-                debug_assert!(prep.q4_scales.len() >= n_blk);
-                debug_assert!(prep.q4_bias.len() >= n_blk);
+
+                assert!(prep.q4_scales.len() >= n_blk);
+                assert!(prep.q4_bias.len() >= n_blk);
+
                 prep.all_zero = quantize_q8_blocks_into(
                     x,
                     &mut prep.q_data[..in_dim],
@@ -1297,6 +1340,10 @@ impl QuantizedMatrix {
                 );
             }
         }
+
+        // Só marca como válida depois que a preparação terminou.
+        prep.prepared_format = Some(self.format());
+        prep.prepared_in_dim = in_dim;
     }
 
     /// Calcula `out = W * x` na thread atual (sem disparar Rayon interno).
@@ -1433,7 +1480,9 @@ impl QuantizedMatrix {
     ) {
         let in_dim = self.in_dim;
         let chunk_rows = chunk_rows.max(1);
-        debug_assert_eq!(out.len(), self.out_dim);
+        assert_eq!(out.len(), self.out_dim);
+
+        prep.validate_for(self.format(), self.in_dim);
 
         if prep.all_zero {
             out.fill(0.0);
@@ -1483,7 +1532,7 @@ impl QuantizedMatrix {
     ) {
         let in_dim = self.in_dim;
         let chunk_rows = chunk_rows.max(1);
-        debug_assert!(outs.iter().all(|o| o.len() == self.out_dim));
+        assert!(outs.iter().all(|o| o.len() == self.out_dim));
 
         if preps.iter().all(|p| p.all_zero) {
             for out in outs {
@@ -2449,7 +2498,8 @@ mod tests {
     }
 
     #[test]
-    fn prepared_input_from_other_format_gives_wrong_result_silently() {
+    #[should_panic(expected = "PreparedInput format mismatch")]
+    fn prepared_input_from_other_format_is_rejected() {
         let (out, inn) = (512, 768);
         let ms = mats(out, inn);
         let (w8, q4) = (&ms[0].1, &ms[1].1);
