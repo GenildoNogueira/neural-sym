@@ -24,6 +24,7 @@ local-gpu = [
 ]
 
 [dependencies]
+memmap2.workspace = true
 llguidance = { workspace = true, optional = true }
 ns-core.workspace = true
 ns-kernels = { workspace = true, optional = true }

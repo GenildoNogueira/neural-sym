@@ -12,6 +12,7 @@ use rayon::prelude::*;
 use safetensors::{Dtype, SafeTensors};
 
 use crate::error::LlmError;
+use crate::nsq4::{Nsq4Archive, Nsq4TensorKind, Nsq4Writer, WeightBuf};
 
 /// Limite seguro para garantir ausência matemática de overflow em acumuladores `i32`:
 /// `127 * 127 * 131_072 = 2_114_060_288 <= i32::MAX (2_147_483_647)`.
@@ -79,11 +80,11 @@ impl QuantFormat {
 #[derive(Debug, Clone)]
 enum QuantizedStorage {
     W8 {
-        data: Box<[i8]>,
-        scales: Box<[f32]>,
+        data: WeightBuf<i8>,
+        scales: WeightBuf<f32>,
     },
     Q4 {
-        blocks: Box<[Q4Block]>,
+        blocks: WeightBuf<Q4Block>,
         blocks_per_row: usize,
     },
 }
@@ -211,8 +212,8 @@ impl QuantizedMatrix {
                         out_dim,
                         in_dim,
                         storage: QuantizedStorage::W8 {
-                            data,
-                            scales: scales.into_boxed_slice(),
+                            data: WeightBuf::from(data),
+                            scales: WeightBuf::from(scales.into_boxed_slice()),
                         },
                     });
                 }
@@ -238,7 +239,7 @@ impl QuantizedMatrix {
                         out_dim,
                         in_dim,
                         storage: QuantizedStorage::Q4 {
-                            blocks: blocks.into_boxed_slice(),
+                            blocks: WeightBuf::from(blocks.into_boxed_slice()),
                             blocks_per_row,
                         },
                     });
@@ -321,8 +322,8 @@ impl QuantizedMatrix {
                 }
 
                 QuantizedStorage::W8 {
-                    data: data.into_boxed_slice(),
-                    scales: scales.into_boxed_slice(),
+                    data: WeightBuf::from(data.into_boxed_slice()),
+                    scales: WeightBuf::from(scales.into_boxed_slice()),
                 }
             }
             QuantFormat::Q4 => {
@@ -338,7 +339,7 @@ impl QuantizedMatrix {
                 }
 
                 QuantizedStorage::Q4 {
-                    blocks: blocks.into_boxed_slice(),
+                    blocks: WeightBuf::from(blocks.into_boxed_slice()),
                     blocks_per_row,
                 }
             }
@@ -360,13 +361,66 @@ impl QuantizedMatrix {
     }
 
     #[must_use]
-    pub const fn weight_bytes(&self) -> usize {
+    pub fn weight_bytes(&self) -> usize {
         match &self.storage {
             QuantizedStorage::W8 { data, scales } => {
                 data.len() + scales.len() * std::mem::size_of::<f32>()
             }
             QuantizedStorage::Q4 { blocks, .. } => blocks.len() * std::mem::size_of::<Q4Block>(),
         }
+    }
+
+    pub fn write_to_nsq4<'a>(&'a self, name: &str, writer: &mut Nsq4Writer<'a>) {
+        match &self.storage {
+            QuantizedStorage::W8 { data, scales } => {
+                writer.push_w8(name, self.out_dim, self.in_dim, data, scales);
+            }
+            QuantizedStorage::Q4 {
+                blocks,
+                blocks_per_row,
+            } => {
+                writer.push_q4(name, self.out_dim, self.in_dim, *blocks_per_row, blocks);
+            }
+        }
+    }
+
+    /// Carrega uma matriz quantizada diretamente via `mmap` zero-copy de um arquivo `.nsq4`.
+    ///
+    /// # Errors
+    /// Retorna [`LlmError::ModelLoad`] se o tensor não existir ou tiver shape/tipo incompatível.
+    pub fn load_from_nsq4(
+        archive: &Nsq4Archive,
+        name: &str,
+        expected_out: usize,
+        expected_in: usize,
+    ) -> Result<Self, LlmError> {
+        let e = archive.entry(name)?;
+        if e.out_dim != expected_out || e.in_dim != expected_in {
+            return Err(LlmError::ModelLoad(format!(
+                "nsq4 matrix '{name}' shape [{}, {}] != [{expected_out}, {expected_in}]",
+                e.out_dim, e.in_dim
+            )));
+        }
+        let storage = match e.kind {
+            Nsq4TensorKind::W8 => QuantizedStorage::W8 {
+                data: archive.map_buf(e.data_offset, e.data_bytes)?,
+                scales: archive.map_buf(e.scales_offset, e.scales_bytes)?,
+            },
+            Nsq4TensorKind::Q4 => QuantizedStorage::Q4 {
+                blocks: archive.map_buf(e.data_offset, e.data_bytes)?,
+                blocks_per_row: e.blocks_per_row,
+            },
+            other => {
+                return Err(LlmError::ModelLoad(format!(
+                    "nsq4 matrix '{name}' has unexpected kind {other:?}"
+                )));
+            }
+        };
+        Ok(Self {
+            out_dim: e.out_dim,
+            in_dim: e.in_dim,
+            storage,
+        })
     }
 
     /// Bytes físicos de uma única linha na RAM (usado para contabilizar leituras esparsas).

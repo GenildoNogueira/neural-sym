@@ -2,6 +2,7 @@
 #![warn(clippy::all)]
 
 pub mod q3;
+pub mod mmap_buf;
 pub mod w8;
 pub mod wkv7;
 

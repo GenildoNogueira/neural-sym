@@ -135,7 +135,7 @@ impl SparseExpert {
     }
 
     #[must_use]
-    pub const fn weight_bytes(&self) -> usize {
+    pub fn weight_bytes(&self) -> usize {
         self.key.weight_bytes() + self.value.weight_bytes()
     }
 }
@@ -301,7 +301,7 @@ impl SparseMoeFfn {
     }
 
     #[must_use]
-    pub const fn weight_bytes(&self) -> usize {
+    pub fn weight_bytes(&self) -> usize {
         self.total_weight_bytes
     }
 

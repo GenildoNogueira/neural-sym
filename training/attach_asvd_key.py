@@ -307,7 +307,7 @@ def main() -> None:
     parser.add_argument("--out-dir", type=Path, default=Path("artifacts/rwkv7_g1_15b_asvd"))
     parser.add_argument("--text-file", type=Path, default=Path("artifacts/verified_dataset.jsonl"))
     parser.add_argument("--rank", type=int, default=64)
-    parser.add_argument("--top-k", type=int, default=2048, help="Linhas lidas por token (2048 = 25% de 8192)")
+    parser.add_argument("--top-k", type=int, default=2048, help="Linhas lidas por token (2048 = 25%% de 8192)")
     parser.add_argument("--calib-tokens", type=int, default=1024)
     parser.add_argument(
         "--skip-layers",

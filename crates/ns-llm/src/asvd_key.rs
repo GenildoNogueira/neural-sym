@@ -160,8 +160,49 @@ impl AsvdKeyPredictor {
     }
 
     #[must_use]
-    pub const fn weight_bytes(&self) -> usize {
+    pub fn weight_bytes(&self) -> usize {
         self.v_proj.weight_bytes() + self.u_proj.weight_bytes()
+    }
+
+    pub fn write_to_nsq4<'a>(&'a self, prefix: &str, writer: &mut crate::nsq4::Nsq4Writer<'a>) {
+        self.v_proj
+            .write_to_nsq4(&format!("{prefix}.key_asvd_v.weight"), writer);
+        self.u_proj
+            .write_to_nsq4(&format!("{prefix}.key_asvd_u.weight"), writer);
+    }
+
+    /// Carrega os fatores ASVD de um arquivo `.nsq4` respeitando `NS_FFN_ASVD_DISABLE` / `NS_FFN_ASVD_TOP_K`.
+    ///
+    /// # Errors
+    /// Retorna [`LlmError::ModelLoad`] se apenas um dos tensores existir ou tiver shape inválido.
+    pub fn load_from_nsq4(
+        archive: &crate::nsq4::Nsq4Archive,
+        prefix: &str,
+        d_model: usize,
+        ffn_dim: usize,
+        rank: usize,
+        default_top_k: usize,
+    ) -> Result<Option<Self>, LlmError> {
+        if env_asvd_disabled() || rank == 0 {
+            return Ok(None);
+        }
+        let top_k = env_asvd_top_k_override().unwrap_or(default_top_k);
+        if top_k == 0 || top_k >= ffn_dim {
+            return Ok(None);
+        }
+        let v_name = format!("{prefix}.key_asvd_v.weight");
+        let u_name = format!("{prefix}.key_asvd_u.weight");
+        if !archive.has_tensor(&v_name) && !archive.has_tensor(&u_name) {
+            return Ok(None);
+        }
+        let v_proj = QuantizedMatrix::load_from_nsq4(archive, &v_name, rank, d_model)?;
+        let u_proj = QuantizedMatrix::load_from_nsq4(archive, &u_name, ffn_dim, rank)?;
+        Ok(Some(Self {
+            rank,
+            top_k,
+            v_proj,
+            u_proj,
+        }))
     }
 }
 

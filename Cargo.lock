@@ -1508,12 +1508,16 @@ dependencies = [
 [[package]]
 name = "ns-kernels"
 version = "0.1.0"
+dependencies = [
+ "memmap2",
+]
 
 [[package]]
 name = "ns-llm"
 version = "0.1.0"
 dependencies = [
  "llguidance",
+ "memmap2",
  "ns-core",
  "ns-kernels",
  "rayon",

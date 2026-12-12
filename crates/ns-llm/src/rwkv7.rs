@@ -14,6 +14,7 @@ use safetensors::{Dtype, SafeTensors};
 use serde::{Deserialize, Serialize};
 
 use crate::asvd_key::{AsvdKeyPredictor, AsvdKeyScratch};
+use crate::nsq4::{Nsq4Archive, Nsq4TensorKind, Nsq4Writer, WeightBuf};
 use crate::chat::{ChatRng, ChatSamplingConfig, ChatTurnStats, Utf8StreamBuffer, sample_logits};
 use crate::error::LlmError;
 use crate::isa::{Expect, Op, Sym, decode_one, expect};
@@ -484,7 +485,7 @@ impl IsaHeadWeights {
         })
     }
 
-    const fn weight_bytes(&self) -> usize {
+    fn weight_bytes(&self) -> usize {
         (self.op_emb.len()
             + self.op_head.len()
             + self.num_emb.len()
@@ -552,12 +553,12 @@ struct LayerNormWeights {
 #[derive(Debug, Clone)]
 enum EmbeddingTable {
     F32 {
-        data: Box<[f32]>,
+        data: WeightBuf<f32>,
         d_model: usize,
     },
     I8 {
-        data: Box<[i8]>,
-        scales: Box<[f32]>,
+        data: WeightBuf<i8>,
+        scales: WeightBuf<f32>,
         d_model: usize,
     },
 }
@@ -596,14 +597,14 @@ impl EmbeddingTable {
                 .map(f32::from_le_bytes)
                 .collect();
             return Ok(Self::I8 {
-                data,
-                scales,
+                data: WeightBuf::Owned(data),
+                scales: WeightBuf::Owned(scales),
                 d_model,
             });
         }
 
         let data = read_f32_boxed(st, "emb.weight", &[vocab_size, d_model])?;
-        Ok(Self::F32 { data, d_model })
+        Ok(Self::F32 { data: WeightBuf::Owned(data), d_model })
     }
 
     fn lookup_into(&self, token_id: usize, out: &mut [f32]) -> Result<(), LlmError> {
@@ -646,7 +647,7 @@ impl EmbeddingTable {
         }
     }
 
-    const fn bytes(&self) -> usize {
+    fn bytes(&self) -> usize {
         match self {
             Self::F32 { data, .. } => data.len() * std::mem::size_of::<f32>(),
             Self::I8 { data, scales, .. } => data.len() + scales.len() * std::mem::size_of::<f32>(),
@@ -660,8 +661,8 @@ impl EmbeddingTable {
 pub struct SparseColQuantizedMatrix {
     in_dim: usize,
     out_dim: usize,
-    cols_q: Box<[i8]>,
-    col_scales: Box<[f32]>,
+    cols_q: WeightBuf<i8>,
+    col_scales: WeightBuf<f32>,
 }
 
 impl SparseColQuantizedMatrix {
@@ -708,8 +709,8 @@ impl SparseColQuantizedMatrix {
         Ok(Self {
             in_dim,
             out_dim,
-            cols_q: cols_q.into_boxed_slice(),
-            col_scales: col_scales.into_boxed_slice(),
+            cols_q: WeightBuf::from(cols_q.into_boxed_slice()),
+            col_scales: WeightBuf::from(col_scales.into_boxed_slice()),
         })
     }
 
@@ -952,8 +953,36 @@ impl SparseColQuantizedMatrix {
     }
 
     #[must_use]
-    pub const fn weight_bytes(&self) -> usize {
+    pub fn weight_bytes(&self) -> usize {
         self.cols_q.len() + self.col_scales.len() * std::mem::size_of::<f32>()
+    }
+
+    fn write_to_nsq4<'a>(&'a self, name: &str, writer: &mut Nsq4Writer<'a>) {
+        writer.push_sparse_col_w8(name, self.out_dim, self.in_dim, &self.cols_q, &self.col_scales);
+    }
+
+    fn load_from_nsq4(
+        archive: &Nsq4Archive,
+        name: &str,
+        expected_out: usize,
+        expected_in: usize,
+    ) -> Result<Self, LlmError> {
+        let e = archive.entry(name)?;
+        if e.kind != Nsq4TensorKind::SparseColW8
+            || e.out_dim != expected_out
+            || e.in_dim != expected_in
+        {
+            return Err(LlmError::ModelLoad(format!(
+                "nsq4 sparse col '{name}' mismatch: kind={:?} [{}, {}] != [{expected_out}, {expected_in}]",
+                e.kind, e.out_dim, e.in_dim
+            )));
+        }
+        Ok(Self {
+            out_dim: e.out_dim,
+            in_dim: e.in_dim,
+            cols_q: archive.map_buf(e.data_offset, e.data_bytes)?,
+            col_scales: archive.map_buf(e.scales_offset, e.scales_bytes)?,
+        })
     }
 }
 
@@ -1083,7 +1112,7 @@ struct Rwkv7ChannelMixingWeights {
 }
 
 impl Rwkv7ChannelMixingWeights {
-    const fn weight_bytes(&self) -> usize {
+    fn weight_bytes(&self) -> usize {
         match &self.ffn {
             ChannelMixingFfn::Dense {
                 key,
@@ -1492,7 +1521,11 @@ impl Rwkv7Llm {
     /// # Errors
     ///
     /// Retorna [`LlmError`] se algum arquivo estiver ausente, inválido ou se os tensores falharem.
-    pub fn load_dir_with_quant(
+    /// Carrega sempre a partir de `config.json` + `model.safetensors`, ignorando eventual `model.nsq4`.
+    ///
+    /// # Errors
+    /// Retorna [`LlmError::ModelLoad`] em caso de erro de I/O, JSON ou pesos inválidos.
+    pub fn load_safetensors_dir(
         dir: impl AsRef<Path>,
         quant: Option<QuantChoice>,
     ) -> Result<Self, LlmError> {
@@ -1510,6 +1543,333 @@ impl Rwkv7Llm {
 
         let policy = quant.unwrap_or_else(QuantFormat::policy_from_env);
         Self::from_parts_with_policy(cfg, &vocab_bytes, &weights_bytes, policy)
+    }
+
+    pub fn load_dir_with_quant(
+        dir: impl AsRef<Path>,
+        quant: Option<QuantChoice>,
+    ) -> Result<Self, LlmError> {
+        let dir_ref = dir.as_ref();
+        if dir_ref.is_file() {
+            return Self::load_nsq4(dir_ref);
+        }
+        let disable_nsq4 = matches!(
+            std::env::var("NS_DISABLE_NSQ4")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("1" | "true" | "TRUE" | "yes")
+        );
+        let nsq4_path = dir_ref.join("model.nsq4");
+        if !disable_nsq4 && quant.is_none() && nsq4_path.is_file() {
+            return Self::load_nsq4(nsq4_path);
+        }
+        Self::load_safetensors_dir(dir_ref, quant)
+    }
+
+    /// Serializa o modelo já quantizado (incluindo `vocab.bin`, `Rwkv7Config` e preditores ASVD)
+    /// em um único arquivo `.nsq4` alinhado a 64 bytes para carga instantânea via `mmap`.
+    ///
+    /// # Errors
+    /// Retorna [`LlmError::ModelLoad`] em caso de erro de serialização/I/O ou arquitetura não suportada.
+    pub fn save_nsq4(
+        &self,
+        path: impl AsRef<Path>,
+        vocab_bin: &[u8],
+    ) -> Result<(), LlmError> {
+        let mut w = Nsq4Writer::new(self.cfg.clone(), vocab_bin);
+
+        match &self.emb {
+            EmbeddingTable::F32 { data, .. } => w.push_f32("emb.weight", data),
+            EmbeddingTable::I8 {
+                data,
+                scales,
+                d_model,
+            } => w.push_w8("emb.weight", data.len() / *d_model, *d_model, data, scales),
+        }
+
+        w.push_f32("ln_in.weight", &self.ln_in.weight);
+        w.push_f32("ln_in.bias", &self.ln_in.bias);
+
+        for (layer, block) in self.blocks.iter().enumerate() {
+            let bp = format!("blocks.{layer}");
+            let tm = format!("{bp}.tm");
+            let cm = format!("{bp}.cm");
+
+            w.push_f32(format!("{bp}.ln1.weight"), &block.ln1.weight);
+            w.push_f32(format!("{bp}.ln1.bias"), &block.ln1.bias);
+
+            w.push_f32(format!("{tm}.x_r"), &block.tm.x_r);
+            w.push_f32(format!("{tm}.x_w"), &block.tm.x_w);
+            w.push_f32(format!("{tm}.x_k"), &block.tm.x_k);
+            w.push_f32(format!("{tm}.x_v"), &block.tm.x_v);
+            w.push_f32(format!("{tm}.x_a"), &block.tm.x_a);
+            w.push_f32(format!("{tm}.x_g"), &block.tm.x_g);
+
+            block.tm.receptance.write_to_nsq4(&format!("{tm}.receptance.weight"), &mut w);
+            block.tm.key.write_to_nsq4(&format!("{tm}.key.weight"), &mut w);
+            block.tm.value.write_to_nsq4(&format!("{tm}.value.weight"), &mut w);
+            block.tm.output.write_to_nsq4(&format!("{tm}.output.weight"), &mut w);
+
+            w.push_f32(format!("{tm}.w0"), &block.tm.w0);
+            block.tm.w1.write_to_nsq4(&format!("{tm}.w1.weight"), &mut w);
+            block.tm.w2.write_to_nsq4(&format!("{tm}.w2.weight"), &mut w);
+
+            w.push_f32(format!("{tm}.a0"), &block.tm.a0);
+            block.tm.a1.write_to_nsq4(&format!("{tm}.a1.weight"), &mut w);
+            block.tm.a2.write_to_nsq4(&format!("{tm}.a2.weight"), &mut w);
+
+            if let Some(vr) = &block.tm.v_res {
+                w.push_f32(format!("{tm}.v0"), &vr.v0);
+                vr.v1.write_to_nsq4(&format!("{tm}.v1.weight"), &mut w);
+                vr.v2.write_to_nsq4(&format!("{tm}.v2.weight"), &mut w);
+            }
+
+            block.tm.g1.write_to_nsq4(&format!("{tm}.g1.weight"), &mut w);
+            block.tm.g2.write_to_nsq4(&format!("{tm}.g2.weight"), &mut w);
+
+            w.push_f32(format!("{tm}.k_k"), &block.tm.k_k);
+            w.push_f32(format!("{tm}.k_a"), &block.tm.k_a);
+            w.push_f32(format!("{tm}.r_k"), &block.tm.r_k);
+            w.push_f32(format!("{tm}.ln_x.weight"), &block.tm.ln_x.weight);
+            w.push_f32(format!("{tm}.ln_x.bias"), &block.tm.ln_x.bias);
+
+            w.push_f32(format!("{bp}.ln2.weight"), &block.ln2.weight);
+            w.push_f32(format!("{bp}.ln2.bias"), &block.ln2.bias);
+            w.push_f32(format!("{cm}.x_k"), &block.cm.x_k);
+
+            match &block.cm.ffn {
+                ChannelMixingFfn::Dense {
+                    key,
+                    value,
+                    key_predictor,
+                } => {
+                    key.write_to_nsq4(&format!("{cm}.key.weight"), &mut w);
+                    value.write_to_nsq4(&format!("{cm}.value.weight"), &mut w);
+                    if let Some(pred) = key_predictor {
+                        pred.write_to_nsq4(&cm, &mut w);
+                    }
+                }
+                ChannelMixingFfn::SparseMoe(_) => {
+                    return Err(LlmError::ModelLoad(
+                        "nsq4 save for SparseMoe is not implemented yet".to_owned(),
+                    ));
+                }
+            }
+        }
+
+        w.push_f32("ln_out.weight", &self.ln_out.weight);
+        w.push_f32("ln_out.bias", &self.ln_out.bias);
+        self.head.write_to_nsq4("head.weight", &mut w);
+
+        if let Some(isa) = &self.isa_head {
+            w.push_f32("isa.op_emb.weight", &isa.op_emb);
+            w.push_f32("isa.op_head.weight", &isa.op_head);
+            w.push_f32("isa.num_emb.weight", &isa.num_emb);
+            w.push_f32("isa.num_head.weight", &isa.num_head);
+            w.push_f32("isa.ctl_emb.weight", &isa.ctl_emb);
+            w.push_f32("isa.ctl_head.weight", &isa.ctl_head);
+            w.push_f32("isa.ptr_q.weight", &isa.ptr_q);
+            w.push_f32("isa.ptr_k.weight", &isa.ptr_k);
+            w.push_f32("isa.ptr_in.weight", &isa.ptr_in);
+            w.push_f32("isa.ptr_tag", &isa.ptr_tag);
+        }
+
+        w.write_to_file(path)
+    }
+
+    /// Abre um modelo `.nsq4` via `mmap` zero-copy (carga instantânea, sem cópia de pesos na RAM).
+    ///
+    /// # Errors
+    /// Retorna [`LlmError::ModelLoad`] se o arquivo estiver ausente, corrompido ou incompatível.
+    pub fn load_nsq4(path: impl AsRef<Path>) -> Result<Self, LlmError> {
+        let archive = Nsq4Archive::open(path)?;
+        let cfg = archive.config().clone();
+        if cfg.moe_num_experts > 0 {
+            return Err(LlmError::ModelLoad(
+                "nsq4 load for SparseMoe is not implemented yet".to_owned(),
+            ));
+        }
+
+        let d = cfg.d_model;
+        let ffn = cfg.ffn_dim;
+        let vocab_bin = archive.vocab_bytes()?;
+        let words = parse_vocab_bin(vocab_bin, cfg.vocab_size)?;
+        let vocab_u32 = u32::try_from(cfg.vocab_size)
+            .map_err(|_| LlmError::InvalidConfig("vocab_size exceeds u32"))?;
+        let eos_u32 = TokenId::try_from(cfg.eos_token_id)
+            .map_err(|_| LlmError::InvalidConfig("eos_token_id exceeds u32"))?;
+
+        let rx_info = TokRxInfo::new(vocab_u32, eos_u32);
+        let tok_trie = TokTrie::from(&rx_info, &words);
+
+        let emb_e = archive.entry("emb.weight")?;
+        let emb = match emb_e.kind {
+            Nsq4TensorKind::F32 => {
+                if emb_e.out_dim != cfg.vocab_size.saturating_mul(d) {
+                    return Err(LlmError::ModelLoad(format!(
+                        "nsq4 emb.weight len {} != {}",
+                        emb_e.out_dim,
+                        cfg.vocab_size.saturating_mul(d)
+                    )));
+                }
+                EmbeddingTable::F32 {
+                    data: archive.map_buf(emb_e.data_offset, emb_e.data_bytes)?,
+                    d_model: d,
+                }
+            }
+            Nsq4TensorKind::W8 => {
+                if emb_e.out_dim != cfg.vocab_size || emb_e.in_dim != d {
+                    return Err(LlmError::ModelLoad(format!(
+                        "nsq4 emb.weight shape [{}, {}] != [{}, {}]",
+                        emb_e.out_dim, emb_e.in_dim, cfg.vocab_size, d
+                    )));
+                }
+                EmbeddingTable::I8 {
+                    data: archive.map_buf(emb_e.data_offset, emb_e.data_bytes)?,
+                    scales: archive.map_buf(emb_e.scales_offset, emb_e.scales_bytes)?,
+                    d_model: d,
+                }
+            }
+            other => {
+                return Err(LlmError::ModelLoad(format!(
+                    "nsq4 emb.weight unexpected kind {other:?}"
+                )));
+            }
+        };
+
+        let ln_in = LayerNormWeights {
+            weight: archive.load_f32_boxed("ln_in.weight", d)?,
+            bias: archive.load_f32_boxed("ln_in.bias", d)?,
+        };
+
+        let mut blocks = Vec::with_capacity(cfg.n_layers);
+        for layer in 0..cfg.n_layers {
+            let bp = format!("blocks.{layer}");
+            let tm = format!("{bp}.tm");
+            let cm = format!("{bp}.cm");
+
+            let ln1 = LayerNormWeights {
+                weight: archive.load_f32_boxed(&format!("{bp}.ln1.weight"), d)?,
+                bias: archive.load_f32_boxed(&format!("{bp}.ln1.bias"), d)?,
+            };
+
+            let w_lora = archive.entry(&format!("{tm}.w1.weight"))?.out_dim;
+            let a_lora = archive.entry(&format!("{tm}.a1.weight"))?.out_dim;
+            let g_lora = archive.entry(&format!("{tm}.g1.weight"))?.out_dim;
+
+            let v_res = if archive.has_tensor(&format!("{tm}.v0")) {
+                let v_lora = archive.entry(&format!("{tm}.v1.weight"))?.out_dim;
+                Some(ValueResidualWeights {
+                    v0: archive.load_f32_boxed(&format!("{tm}.v0"), d)?,
+                    v1: QuantizedMatrix::load_from_nsq4(&archive, &format!("{tm}.v1.weight"), v_lora, d)?,
+                    v2: QuantizedMatrix::load_from_nsq4(&archive, &format!("{tm}.v2.weight"), d, v_lora)?,
+                    lora_dim: v_lora,
+                })
+            } else {
+                None
+            };
+
+            let tm_weights = Rwkv7TimeMixingWeights {
+                x_r: archive.load_f32_boxed(&format!("{tm}.x_r"), d)?,
+                x_w: archive.load_f32_boxed(&format!("{tm}.x_w"), d)?,
+                x_k: archive.load_f32_boxed(&format!("{tm}.x_k"), d)?,
+                x_v: archive.load_f32_boxed(&format!("{tm}.x_v"), d)?,
+                x_a: archive.load_f32_boxed(&format!("{tm}.x_a"), d)?,
+                x_g: archive.load_f32_boxed(&format!("{tm}.x_g"), d)?,
+                receptance: QuantizedMatrix::load_from_nsq4(&archive, &format!("{tm}.receptance.weight"), d, d)?,
+                key: QuantizedMatrix::load_from_nsq4(&archive, &format!("{tm}.key.weight"), d, d)?,
+                value: QuantizedMatrix::load_from_nsq4(&archive, &format!("{tm}.value.weight"), d, d)?,
+                output: QuantizedMatrix::load_from_nsq4(&archive, &format!("{tm}.output.weight"), d, d)?,
+                w0: archive.load_f32_boxed(&format!("{tm}.w0"), d)?,
+                w1: QuantizedMatrix::load_from_nsq4(&archive, &format!("{tm}.w1.weight"), w_lora, d)?,
+                w2: QuantizedMatrix::load_from_nsq4(&archive, &format!("{tm}.w2.weight"), d, w_lora)?,
+                a0: archive.load_f32_boxed(&format!("{tm}.a0"), d)?,
+                a1: QuantizedMatrix::load_from_nsq4(&archive, &format!("{tm}.a1.weight"), a_lora, d)?,
+                a2: QuantizedMatrix::load_from_nsq4(&archive, &format!("{tm}.a2.weight"), d, a_lora)?,
+                v_res,
+                g1: QuantizedMatrix::load_from_nsq4(&archive, &format!("{tm}.g1.weight"), g_lora, d)?,
+                g2: QuantizedMatrix::load_from_nsq4(&archive, &format!("{tm}.g2.weight"), d, g_lora)?,
+                k_k: archive.load_f32_boxed(&format!("{tm}.k_k"), d)?,
+                k_a: archive.load_f32_boxed(&format!("{tm}.k_a"), d)?,
+                r_k: archive.load_f32_boxed(&format!("{tm}.r_k"), d)?,
+                ln_x: LayerNormWeights {
+                    weight: archive.load_f32_boxed(&format!("{tm}.ln_x.weight"), d)?,
+                    bias: archive.load_f32_boxed(&format!("{tm}.ln_x.bias"), d)?,
+                },
+            };
+
+            let ln2 = LayerNormWeights {
+                weight: archive.load_f32_boxed(&format!("{bp}.ln2.weight"), d)?,
+                bias: archive.load_f32_boxed(&format!("{bp}.ln2.bias"), d)?,
+            };
+
+            let key_predictor = AsvdKeyPredictor::load_from_nsq4(
+                &archive,
+                &cm,
+                d,
+                ffn,
+                cfg.ffn_key_asvd_rank,
+                cfg.ffn_key_asvd_top_k,
+            )?;
+
+            let cm_weights = Rwkv7ChannelMixingWeights {
+                x_k: archive.load_f32_boxed(&format!("{cm}.x_k"), d)?,
+                ffn: ChannelMixingFfn::Dense {
+                    key: QuantizedMatrix::load_from_nsq4(&archive, &format!("{cm}.key.weight"), ffn, d)?,
+                    value: SparseColQuantizedMatrix::load_from_nsq4(&archive, &format!("{cm}.value.weight"), d, ffn)?,
+                    key_predictor,
+                },
+            };
+
+            blocks.push(Rwkv7BlockWeights {
+                ln1,
+                tm: tm_weights,
+                ln2,
+                cm: cm_weights,
+            });
+        }
+
+        let ln_out = LayerNormWeights {
+            weight: archive.load_f32_boxed("ln_out.weight", d)?,
+            bias: archive.load_f32_boxed("ln_out.bias", d)?,
+        };
+        let head = QuantizedMatrix::load_from_nsq4(&archive, "head.weight", cfg.vocab_size, d)?;
+
+        let isa_head = if archive.has_tensor("isa.ptr_tag") {
+            let num_vocab = archive.entry("isa.num_emb.weight")?.out_dim / d;
+            let ptr_dim = archive.entry("isa.ptr_q.weight")?.out_dim / d;
+            Some(IsaHeadWeights {
+                d_model: d,
+                ptr_dim,
+                num_vocab,
+                op_emb: archive.load_f32_boxed("isa.op_emb.weight", ISA_OP_COUNT * d)?,
+                op_head: archive.load_f32_boxed("isa.op_head.weight", ISA_OP_COUNT * d)?,
+                num_emb: archive.load_f32_boxed("isa.num_emb.weight", num_vocab * d)?,
+                num_head: archive.load_f32_boxed("isa.num_head.weight", num_vocab * d)?,
+                ctl_emb: archive.load_f32_boxed("isa.ctl_emb.weight", ISA_CTL_COUNT * d)?,
+                ctl_head: archive.load_f32_boxed("isa.ctl_head.weight", ISA_CTL_COUNT * d)?,
+                ptr_q: archive.load_f32_boxed("isa.ptr_q.weight", ptr_dim * d)?,
+                ptr_k: archive.load_f32_boxed("isa.ptr_k.weight", ptr_dim * d)?,
+                ptr_in: archive.load_f32_boxed("isa.ptr_in.weight", d * ptr_dim)?,
+                ptr_tag: archive.load_f32_boxed("isa.ptr_tag", d)?,
+            })
+        } else {
+            None
+        };
+
+        Ok(Self {
+            cfg,
+            tok_trie,
+            emb,
+            ln_in,
+            blocks: blocks.into_boxed_slice(),
+            ln_out,
+            head,
+            isa_head,
+            max_new_tokens: 256,
+            prefix_cache: Mutex::new(PrefixStateCache::default()),
+        })
     }
 
     /// Constrói o motor completo em RAM a partir de `config`, `vocab.bin` e `model.safetensors`

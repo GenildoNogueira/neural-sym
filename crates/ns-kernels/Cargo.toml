@@ -7,5 +7,6 @@ license.workspace = true
 description = "Kernels SIMD isolados (AVX2/FMA/F16C e ARM64 NEON) para Q4, W8 e WKV7 do NeuroSym"
 
 [dependencies]
+memmap2 = "0.9"
 
 [lints]
