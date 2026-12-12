@@ -14,6 +14,7 @@ use safetensors::{Dtype, SafeTensors};
 use serde::{Deserialize, Serialize};
 
 use crate::asvd_key::{AsvdKeyPredictor, AsvdKeyScratch};
+use crate::rosa::RosaAutomaton;
 use crate::nsq4::{Nsq4Archive, Nsq4TensorKind, Nsq4Writer, WeightBuf};
 use crate::chat::{ChatRng, ChatSamplingConfig, ChatTurnStats, Utf8StreamBuffer, sample_logits};
 use crate::error::LlmError;
@@ -291,6 +292,7 @@ pub struct Rwkv7ChatSession<'a> {
     model: &'a Rwkv7Llm,
     state: Rwkv7State,
     logits_buf: Box<[f32]>,
+    rosa: RosaAutomaton,
 
     rng: ChatRng,
     turn_count: usize,
@@ -315,6 +317,7 @@ impl Rwkv7ChatSession<'_> {
     pub fn reset(&mut self, system_prompt: Option<&str>) -> Result<(), LlmError> {
         let fresh = self.model.start_chat(system_prompt)?;
         self.state = fresh.state;
+        self.rosa = fresh.rosa;
         self.turn_count = 0;
         self.ends_with_blank_line = false;
         self.total_tokens_seen = fresh.total_tokens_seen;
@@ -362,59 +365,217 @@ impl Rwkv7ChatSession<'_> {
 
         let prompt_ids = self.model.tok_trie.greedy_tokenize(turn_prefix.as_bytes());
         let t0 = Instant::now();
+        let d = self.model.cfg.d_model;
+        let v = self.model.cfg.vocab_size;
 
-        for &tok in &prompt_ids {
-            let id = usize::try_from(tok)
+        // Prefill em lotes de 4 via `forward_hidden_chunk4`, deixando o último token pendente
+        // para o primeiro passo (permite especulação ROSA já no token 0 da resposta).
+        let mut x0 = vec![0.0_f32; d];
+        let mut x1 = vec![0.0_f32; d];
+        let mut x2 = vec![0.0_f32; d];
+        let mut x3 = vec![0.0_f32; d];
+
+        let prefill_n = prompt_ids.len().saturating_sub(1);
+        let mut pi = 0_usize;
+        while pi + 4 <= prefill_n {
+            let chunk = [
+                usize::try_from(prompt_ids[pi])
+                    .map_err(|_| LlmError::Inference("prompt token id overflow".to_owned()))?,
+                usize::try_from(prompt_ids[pi + 1])
+                    .map_err(|_| LlmError::Inference("prompt token id overflow".to_owned()))?,
+                usize::try_from(prompt_ids[pi + 2])
+                    .map_err(|_| LlmError::Inference("prompt token id overflow".to_owned()))?,
+                usize::try_from(prompt_ids[pi + 3])
+                    .map_err(|_| LlmError::Inference("prompt token id overflow".to_owned()))?,
+            ];
+            self.model.forward_hidden_chunk4(
+                chunk,
+                &mut self.state,
+                [&mut x0, &mut x1, &mut x2, &mut x3],
+            )?;
+            pi += 4;
+        }
+        while pi < prefill_n {
+            let id = usize::try_from(prompt_ids[pi])
                 .map_err(|_| LlmError::Inference("prompt token id overflow".to_owned()))?;
             self.model.forward_hidden(id, &mut self.state)?;
+            pi += 1;
         }
         self.total_tokens_seen = self.total_tokens_seen.saturating_add(prompt_ids.len());
+
+        let mut last_match = self.rosa.extend_tokens(&prompt_ids);
+        let mut pending_tok: Option<usize> = match prompt_ids.last() {
+            Some(&tok) => Some(
+                usize::try_from(tok)
+                    .map_err(|_| LlmError::Inference("prompt token id overflow".to_owned()))?,
+            ),
+            None => None,
+        };
 
         let mut recent: VecDeque<usize> = VecDeque::with_capacity(64);
         let mut utf8_buf = Utf8StreamBuffer::default();
         let mut reply_accum = String::with_capacity(256);
         let mut generated_tokens = 0_usize;
+        let max_new = sampling.max_new_tokens.max(1);
 
-        for _ in 0..sampling.max_new_tokens.max(1) {
-            self.model.head.matvec_into(
-                &self.state.scratch.x_out,
-                &mut self.state.scratch.q_input,
-                &mut self.logits_buf,
-            );
-            let next_id = sample_logits(&mut self.logits_buf, &recent, sampling, &mut self.rng);
+        let mut l0 = vec![0.0_f32; v];
+        let mut l1 = vec![0.0_f32; v];
+        let mut l2 = vec![0.0_f32; v];
+        let mut l3 = vec![0.0_f32; v];
+        let mut draft = [0_u32; 3];
 
-            if next_id == self.model.cfg.eos_token_id {
-                break;
-            }
-
+        // Helper inline para emitir um token aceito e sinalizar parada por `\n\n`.
+        let mut emit_token = |next_id: usize,
+                              recent: &mut VecDeque<usize>,
+                              utf8_buf: &mut Utf8StreamBuffer,
+                              reply_accum: &mut String,
+                              generated_tokens: &mut usize,
+                              ends_with_blank_line: &mut bool|
+         -> Result<bool, LlmError> {
             if recent.len() >= 64 {
                 recent.pop_front();
             }
             recent.push_back(next_id);
+            *generated_tokens = generated_tokens.saturating_add(1);
 
             let tok_u32 = TokenId::try_from(next_id)
                 .map_err(|_| LlmError::Inference("generated token id exceeds u32".to_owned()))?;
             let piece = utf8_buf.push_bytes(self.model.tok_trie.token(tok_u32));
-
-            // Avança o estado com o token gerado antes de verificar parada para manter o estado coerente
-            self.model.forward_hidden(next_id, &mut self.state)?;
-            generated_tokens = generated_tokens.saturating_add(1);
-            self.total_tokens_seen = self.total_tokens_seen.saturating_add(1);
-
             if !piece.is_empty() {
                 let prev_len = reply_accum.len();
                 reply_accum.push_str(&piece);
-
-                // Delimitador oficial de fim de turno do RWKV-7 G1: "\n\n" após texto gerado
                 if let Some(stop_pos) = reply_accum.find("\n\n") {
                     if stop_pos > prev_len {
                         on_chunk(&reply_accum[prev_len..stop_pos]);
                     }
-                    self.ends_with_blank_line = true;
-                    break;
+                    *ends_with_blank_line = true;
+                    return Ok(true);
                 }
                 on_chunk(&piece);
             }
+            Ok(false)
+        };
+
+        while generated_tokens < max_new {
+            let rem = max_new - generated_tokens;
+            let can_spec = pending_tok.is_some()
+                && rem >= 4
+                && self.rosa.propose_draft(last_match, 3, &mut draft) == 3;
+
+            if !can_spec {
+                if let Some(tok_id) = pending_tok.take() {
+                    self.model.forward_hidden(tok_id, &mut self.state)?;
+                }
+                self.model.head.matvec_into(
+                    &self.state.scratch.x_out,
+                    &mut self.state.scratch.q_input,
+                    &mut self.logits_buf,
+                );
+                let next_id = sample_logits(&mut self.logits_buf, &recent, sampling, &mut self.rng);
+                if next_id == self.model.cfg.eos_token_id {
+                    break;
+                }
+                let tok_u32 = TokenId::try_from(next_id)
+                    .map_err(|_| LlmError::Inference("generated token id exceeds u32".to_owned()))?;
+                last_match = self.rosa.push(tok_u32);
+                self.total_tokens_seen = self.total_tokens_seen.saturating_add(1);
+                let stopped = emit_token(
+                    next_id,
+                    &mut recent,
+                    &mut utf8_buf,
+                    &mut reply_accum,
+                    &mut generated_tokens,
+                    &mut self.ends_with_blank_line,
+                )?;
+                pending_tok = Some(next_id);
+                if stopped {
+                    break;
+                }
+                continue;
+            }
+
+            // Caminho rápido: ROSA propôs 3 tokens -> valida 4 de uma vez com `chunk4` + `matmul4_into`.
+            let cur_tok = pending_tok.take().unwrap_or(0);
+            let d_ids = [
+                usize::try_from(draft[0])
+                    .map_err(|_| LlmError::Inference("draft token overflow".to_owned()))?,
+                usize::try_from(draft[1])
+                    .map_err(|_| LlmError::Inference("draft token overflow".to_owned()))?,
+                usize::try_from(draft[2])
+                    .map_err(|_| LlmError::Inference("draft token overflow".to_owned()))?,
+            ];
+            let backup_state = self.state.clone();
+
+            self.model.forward_hidden_chunk4(
+                [cur_tok, d_ids[0], d_ids[1], d_ids[2]],
+                &mut self.state,
+                [&mut x0, &mut x1, &mut x2, &mut x3],
+            )?;
+            self.model
+                .project_hidden_chunk4_into([&x0, &x1, &x2, &x3], [&mut l0, &mut l1, &mut l2, &mut l3])?;
+
+            let mut logits_arr = [l0.as_mut_slice(), l1.as_mut_slice(), l2.as_mut_slice(), l3.as_mut_slice()];
+            let mut accepted_prefix: Vec<usize> = Vec::with_capacity(4);
+            let mut stop_now = false;
+            let mut full_accept = true;
+
+            for step in 0..4_usize {
+                let pred = sample_logits(logits_arr[step], &recent, sampling, &mut self.rng);
+                if pred == self.model.cfg.eos_token_id {
+                    full_accept = false;
+                    stop_now = true;
+                    break;
+                }
+                let pred_u32 = TokenId::try_from(pred)
+                    .map_err(|_| LlmError::Inference("generated token id exceeds u32".to_owned()))?;
+                last_match = self.rosa.push(pred_u32);
+                self.total_tokens_seen = self.total_tokens_seen.saturating_add(1);
+                let hit_stop = emit_token(
+                    pred,
+                    &mut recent,
+                    &mut utf8_buf,
+                    &mut reply_accum,
+                    &mut generated_tokens,
+                    &mut self.ends_with_blank_line,
+                )?;
+                accepted_prefix.push(pred);
+
+                if hit_stop {
+                    full_accept = false;
+                    stop_now = true;
+                    break;
+                }
+                if step < 3 && pred != d_ids[step] {
+                    full_accept = false;
+                    break;
+                }
+            }
+
+            if full_accept {
+                // Todos os 3 rascunhos bateram: estado já inclui cur_tok, d0, d1, d2; só falta o 4º bônus.
+                pending_tok = accepted_prefix.last().copied();
+            } else {
+                // Rollback exato para o ponto onde divergiu (ou onde parou em EOS/`\n\n`).
+                self.state = backup_state;
+                self.model.forward_hidden(cur_tok, &mut self.state)?;
+                if stop_now {
+                    for &tok_id in &accepted_prefix {
+                        self.model.forward_hidden(tok_id, &mut self.state)?;
+                    }
+                    break;
+                }
+                if let Some((&last_tok, init)) = accepted_prefix.split_last() {
+                    for &tok_id in init {
+                        self.model.forward_hidden(tok_id, &mut self.state)?;
+                    }
+                    pending_tok = Some(last_tok);
+                }
+            }
+        }
+
+        // Garante que o último token gerado foi alimentado no estado para manter coerência entre turnos.
+        if let Some(tok_id) = pending_tok.take() {
+            self.model.forward_hidden(tok_id, &mut self.state)?;
         }
 
         let tail = utf8_buf.flush_lossy();
@@ -3467,6 +3628,7 @@ impl Rwkv7Llm {
             model: self,
             state,
             logits_buf: vec![0.0_f32; self.cfg.vocab_size].into_boxed_slice(),
+            rosa: RosaAutomaton::with_capacity(2048),
             rng: ChatRng::from_clock(),
             turn_count: 0,
             total_tokens_seen,
@@ -3492,6 +3654,43 @@ impl Rwkv7Llm {
         }
         self.head
             .matvec_into(&state.scratch.x_out, &mut state.scratch.q_input, out_logits);
+        Ok(())
+    }
+
+    /// Retorna o `TokTrie` carregado para tokenização e decodificação em exemplos e integrações.
+    #[must_use]
+    pub const fn tok_trie(&self) -> &TokTrie {
+        &self.tok_trie
+    }
+
+    /// Projeta 4 vetores ocultos pós-`ln_out` (`[d_model]`) em lote via `head.matmul4_into`,
+    /// lendo `head.weight` uma única vez (4x menos tráfego de RAM que 4 chamadas separadas).
+    ///
+    /// # Errors
+    /// Retorna [`LlmError::InvalidConfig`] se algum comprimento não bater com `d_model`/`vocab_size`.
+    pub fn project_hidden_chunk4_into(
+        &self,
+        hiddens: [&[f32]; 4],
+        out_logits: [&mut [f32]; 4],
+    ) -> Result<(), LlmError> {
+        let d = self.cfg.d_model;
+        let v = self.cfg.vocab_size;
+        if hiddens.iter().any(|h| h.len() != d) {
+            return Err(LlmError::InvalidConfig(
+                "hidden length must match d_model",
+            ));
+        }
+        if out_logits.iter().any(|o| o.len() != v) {
+            return Err(LlmError::InvalidConfig(
+                "out_logits length must match vocab_size",
+            ));
+        }
+        let mut q_buf = vec![0_i8; d * 4];
+        let (q0, rest) = q_buf.split_at_mut(d);
+        let (q1, rest) = rest.split_at_mut(d);
+        let (q2, q3) = rest.split_at_mut(d);
+        self.head
+            .matmul4_into(hiddens, [q0, q1, q2, q3], out_logits);
         Ok(())
     }
 
