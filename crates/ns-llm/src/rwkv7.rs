@@ -13,7 +13,6 @@ use ns_core::ports::ConstrainedLlm;
 use safetensors::{Dtype, SafeTensors};
 use serde::{Deserialize, Serialize};
 
-use crate::asvd_key::{AsvdKeyPredictor, AsvdKeyScratch};
 use crate::chat::{ChatRng, ChatSamplingConfig, ChatTurnStats, Utf8StreamBuffer, sample_logits};
 use crate::error::LlmError;
 use crate::isa::{Expect, Op, Sym, decode_one, expect};
@@ -280,12 +279,6 @@ pub struct Rwkv7Config {
     /// Teto rígido de colunas ativas por especialista (`0` = apenas esparsidade natural `ReLU²`).
     #[serde(default)]
     pub moe_neuron_top_k: usize,
-    /// Posto do preditor ASVD em `cm.key` (`0` = desativado / denso).
-    #[serde(default)]
-    pub ffn_key_asvd_rank: usize,
-    /// Quantidade padrão de linhas lidas em `cm.key` por token (ex.: `2048` = 25% de `8192`).
-    #[serde(default)]
-    pub ffn_key_asvd_top_k: usize,
 }
 
 /// Sessão de conversa contínua para o RWKV-v7 mantendo o estado matricial O(1) vivo entre turnos.
@@ -1302,7 +1295,6 @@ enum ChannelMixingFfn {
     Dense {
         key: QuantizedMatrix,
         value: SparseColQuantizedMatrix,
-        key_predictor: Option<AsvdKeyPredictor>,
     },
     SparseMoe(SparseMoeFfn),
 }
@@ -1319,13 +1311,8 @@ impl Rwkv7ChannelMixingWeights {
             ChannelMixingFfn::Dense {
                 key,
                 value,
-                key_predictor,
             } => {
-                let pred_bytes = match key_predictor {
-                    Some(p) => p.weight_bytes(),
-                    None => 0,
-                };
-                key.weight_bytes() + value.weight_bytes() + pred_bytes
+                key.weight_bytes() + value.weight_bytes()
             }
             ChannelMixingFfn::SparseMoe(moe) => moe.weight_bytes(),
         }
@@ -1389,7 +1376,6 @@ struct Rwkv7Scratch {
     cm_k: Box<[f32]>,
     q_input: Box<[i8]>,
     moe: Option<SparseMoeScratch>,
-    asvd_key: Option<AsvdKeyScratch>,
     chunk4: Option<Box<Rwkv7Chunk4Scratch>>,
     cm_chunk_rows: usize,
     cm_partials: Box<[Box<[f32]>]>,
@@ -1419,11 +1405,6 @@ impl Rwkv7Scratch {
 
         let moe = if cfg.moe_num_experts > 0 {
             Some(SparseMoeScratch::new(cfg.moe_num_experts, cfg.ffn_dim))
-        } else {
-            None
-        };
-        let asvd_key = if cfg.ffn_key_asvd_rank > 0 {
-            Some(AsvdKeyScratch::new(cfg.ffn_key_asvd_rank, cfg.ffn_dim))
         } else {
             None
         };
@@ -1459,7 +1440,6 @@ impl Rwkv7Scratch {
             cm_k: vec![0.0; cfg.ffn_dim].into_boxed_slice(),
             q_input: vec![0_i8; max_in].into_boxed_slice(),
             moe,
-            asvd_key,
             chunk4: None,
             cm_chunk_rows,
             cm_partials,
@@ -1769,7 +1749,7 @@ impl Rwkv7Llm {
         Self::load_safetensors_dir(dir_ref, quant)
     }
 
-    /// Serializa o modelo já quantizado (incluindo `vocab.bin`, `Rwkv7Config` e preditores ASVD)
+    /// Serializa o modelo já quantizado (incluindo `vocab.bin` e `Rwkv7Config`)
     /// em um único arquivo `.nsq4` alinhado a 64 bytes para carga instantânea via `mmap`.
     ///
     /// # Errors
@@ -1870,13 +1850,9 @@ impl Rwkv7Llm {
                 ChannelMixingFfn::Dense {
                     key,
                     value,
-                    key_predictor,
                 } => {
                     key.write_to_nsq4(&format!("{cm}.key.weight"), &mut w);
                     value.write_to_nsq4(&format!("{cm}.value.weight"), &mut w);
-                    if let Some(pred) = key_predictor {
-                        pred.write_to_nsq4(&cm, &mut w);
-                    }
                 }
                 ChannelMixingFfn::SparseMoe(_) => {
                     return Err(LlmError::ModelLoad(
@@ -2087,14 +2063,6 @@ impl Rwkv7Llm {
                 bias: archive.load_f32_boxed(&format!("{bp}.ln2.bias"), d)?,
             };
 
-            let key_predictor = AsvdKeyPredictor::load_from_nsq4(
-                &archive,
-                &cm,
-                d,
-                ffn,
-                cfg.ffn_key_asvd_rank,
-                cfg.ffn_key_asvd_top_k,
-            )?;
 
             let cm_weights = Rwkv7ChannelMixingWeights {
                 x_k: archive.load_f32_boxed(&format!("{cm}.x_k"), d)?,
@@ -2111,7 +2079,6 @@ impl Rwkv7Llm {
                         d,
                         ffn,
                     )?,
-                    key_predictor,
                 },
             };
 
@@ -2347,17 +2314,6 @@ impl Rwkv7Llm {
                     policy,
                 )?)
             } else {
-                let u_format = QuantFormat::W8;
-
-                let key_predictor = AsvdKeyPredictor::load_optional(
-                    &st,
-                    &format!("{bp}.cm"),
-                    d,
-                    ffn,
-                    cfg.ffn_key_asvd_rank,
-                    cfg.ffn_key_asvd_top_k,
-                    u_format,
-                )?;
                 ChannelMixingFfn::Dense {
                     key: QuantizedMatrix::load_from_safetensors_with_policy(
                         &st,
@@ -2372,7 +2328,6 @@ impl Rwkv7Llm {
                         d,
                         ffn,
                     )?,
-                    key_predictor,
                 }
             };
             let cm = Rwkv7ChannelMixingWeights {
@@ -2688,38 +2643,9 @@ impl Rwkv7Llm {
                 ChannelMixingFfn::Dense {
                     key,
                     value,
-                    key_predictor,
                 } => {
                     let active_cols = AtomicUsize::new(0);
-                    let (used_chunks, key_read_bytes) = if let (Some(pred), Some(asvd_sc)) =
-                        (key_predictor.as_ref(), scratch.asvd_key.as_mut())
-                    {
-                        let tau = pred.predict_threshold(
-                            &scratch.x_shift,
-                            &mut scratch.q_input,
-                            asvd_sc,
-                            &mut scratch.cm_k,
-                        );
-                        prof_lap!(ffn_key_ns, t);
-                        let (chunks, rows_read) = key.matvec_selected_fused_chunks(
-                            &scratch.x_shift,
-                            &mut scratch.q_input,
-                            &scratch.cm_k,
-                            tau,
-                            scratch.cm_chunk_rows,
-                            &mut scratch.cm_partials,
-                            |cols, pre_acts, partial| {
-                                partial.fill(0.0);
-                                let act =
-                                    value.accumulate_sparse_relu2_selected(cols, pre_acts, partial);
-                                active_cols.fetch_add(act, Ordering::Relaxed);
-                            },
-                        );
-                        let key_bytes = pred
-                            .weight_bytes()
-                            .saturating_add(rows_read.saturating_mul(key.row_stride_bytes()));
-                        (chunks, key_bytes)
-                    } else {
+                    let (used_chunks, key_read_bytes) = {
                         let chunks = key.matvec_fused_chunks(
                             &scratch.x_shift,
                             &mut scratch.q_input,
@@ -4226,8 +4152,6 @@ mod tests {
             moe_num_experts: 0,
             moe_top_k: 2,
             moe_neuron_top_k: 0,
-            ffn_key_asvd_rank: 0,
-            ffn_key_asvd_top_k: 0,
         };
 
         let mut bufs: Vec<(String, Vec<usize>, Dtype, Vec<u8>)> = Vec::new();

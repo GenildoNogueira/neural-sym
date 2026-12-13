@@ -300,7 +300,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let model_path = std::env::args()
         .nth(1)
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("artifacts/rwkv7_g1_15b_asvd"));
+        .unwrap_or_else(|| PathBuf::from("artifacts/rwkv7_g1_15b"));
 
     let t_load = Instant::now();
     let model = Rwkv7Llm::load_dir(&model_path)?;

@@ -10,7 +10,6 @@ pub mod mock;
 #[cfg(feature = "custom-rwkv")]
 pub mod chat;
 #[cfg(feature = "custom-rwkv")]
-pub mod asvd_key;
 pub mod nsq4;
 pub mod quant;
 pub mod rosa;

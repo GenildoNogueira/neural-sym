@@ -173,8 +173,6 @@ fn build_synthetic_rwkv7_model() -> Result<Rwkv7Llm, Box<dyn std::error::Error>>
         moe_num_experts: 0,
         moe_top_k: 2,
         moe_neuron_top_k: 0,
-        ffn_key_asvd_rank: 0,
-        ffn_key_asvd_top_k: 0,
     };
 
     let vocab_bin = build_synthetic_vocab_bin(cfg.vocab_size);

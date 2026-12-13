@@ -7,7 +7,7 @@ use ns_llm::rwkv7::Rwkv7Llm;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let mut model_path = PathBuf::from("artifacts/rwkv7_g1_15b_asvd");
+    let mut model_path = PathBuf::from("artifacts/rwkv7_g1_15b");
     let mut no_think = true;
 
     while let Some(arg) = args.next() {
