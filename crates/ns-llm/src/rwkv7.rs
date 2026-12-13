@@ -349,7 +349,7 @@ impl Rwkv7ChatSession<'_> {
     where
         F: FnMut(&str),
     {
-        self.send_message_streaming_inner(user_message, sampling, on_chunk, None)
+        self.send_message_streaming_inner(user_message, sampling, on_chunk, None, None, None)
     }
 
     /// Variante de `send_message_streaming` que emite um `LiveStepSnapshot` por token gerado.
@@ -364,7 +364,31 @@ impl Rwkv7ChatSession<'_> {
         F: FnMut(&str),
         T: FnMut(LiveStepSnapshot),
     {
-        self.send_message_streaming_inner(user_message, sampling, on_chunk, Some(&mut on_telemetry))
+        self.send_message_streaming_inner(user_message, sampling, on_chunk, None, None, Some(&mut on_telemetry))
+    }
+
+    /// Variante com cancelamento cooperativo (`AtomicBool`) e telemetria ativavel ao vivo.
+    pub fn send_message_streaming_controlled<F, T>(
+        &mut self,
+        user_message: &str,
+        sampling: ChatSamplingConfig,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        telemetry_enabled: Option<&std::sync::atomic::AtomicBool>,
+        on_chunk: F,
+        mut on_telemetry: T,
+    ) -> Result<ChatTurnStats, LlmError>
+    where
+        F: FnMut(&str),
+        T: FnMut(LiveStepSnapshot),
+    {
+        self.send_message_streaming_inner(
+            user_message,
+            sampling,
+            on_chunk,
+            cancel,
+            telemetry_enabled,
+            Some(&mut on_telemetry),
+        )
     }
 
     fn send_message_streaming_inner<F>(
@@ -372,11 +396,19 @@ impl Rwkv7ChatSession<'_> {
         user_message: &str,
         sampling: ChatSamplingConfig,
         mut on_chunk: F,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        telemetry_enabled: Option<&std::sync::atomic::AtomicBool>,
         mut on_telemetry: Option<&mut dyn FnMut(LiveStepSnapshot)>,
     ) -> Result<ChatTurnStats, LlmError>
     where
         F: FnMut(&str),
     {
+        let max_new_tokens = if sampling.max_new_tokens == 0 {
+            usize::MAX
+        } else {
+            sampling.max_new_tokens
+        };
+
         let cleaned = user_message.trim().replace("\r\n", "\n");
         let think_suffix = if self.no_think { NO_THINK_SUFFIX } else { THINK_SUFFIX };
         // O `\n\n` que encerrou o turno anterior já foi alimentado no estado: não repetir.
@@ -437,14 +469,17 @@ impl Rwkv7ChatSession<'_> {
         };
 
         let mut recent: VecDeque<usize> = VecDeque::with_capacity(64);
-        let telemetry_t0 = std::time::Instant::now();
+        const TELEMETRY_TPS_WINDOW: usize = 4;
+        let mut telemetry_times: std::collections::VecDeque<std::time::Instant> =
+            std::collections::VecDeque::with_capacity(TELEMETRY_TPS_WINDOW + 1);
+        telemetry_times.push_back(std::time::Instant::now());
         let mut prev_head_energies: Option<Vec<f32>> = None;
         let mut utf8_buf = Utf8StreamBuffer::default();
         let mut reply_accum = String::with_capacity(256);
         let mut emitted_len = 0_usize;
         let mut stopped_on_marker = false;
         let mut generated_tokens = 0_usize;
-        let max_new = sampling.max_new_tokens.max(1);
+        let max_new = max_new_tokens.max(1);
 
         let mut l0 = vec![0.0_f32; v];
         let mut l1 = vec![0.0_f32; v];
@@ -483,6 +518,9 @@ impl Rwkv7ChatSession<'_> {
                 }
                 let mut safe_end = reply_accum.len().saturating_sub(STOP_TURN_MARKER.len());
                 while safe_end > *emitted_len && !reply_accum.is_char_boundary(safe_end) {
+            if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+                break;
+            }
                     safe_end -= 1;
                 }
                 if safe_end > *emitted_len {
@@ -526,7 +564,9 @@ impl Rwkv7ChatSession<'_> {
                     &mut generated_tokens,
                     &mut stopped_on_marker,
                 )?;
-                if let Some(cb) = on_telemetry.as_deref_mut() {
+                let telemetry_on = telemetry_enabled
+                    .is_none_or(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
+                if let Some(cb) = if telemetry_on { on_telemetry.as_deref_mut() } else { None } {
                     let n_layers = self.model.cfg.n_layers;
                     let n_heads = self.model.cfg.d_model / self.model.cfg.head_dim.max(1);
                     let head_energies = self.state.head_rms_energies(
@@ -551,9 +591,23 @@ impl Rwkv7ChatSession<'_> {
                             .map(|tid| String::from_utf8_lossy(self.model.tok_trie.token(tid)).into_owned())
                             .unwrap_or_default()
                     });
-                    let elapsed_s = telemetry_t0.elapsed().as_secs_f64();
-                    let instant_tps = if elapsed_s > 1e-6 {
-                        generated_tokens as f64 / elapsed_s
+                    let now = std::time::Instant::now();
+                    if telemetry_times
+                        .back()
+                        .is_some_and(|prev| now.duration_since(*prev).as_secs_f64() > 1.5)
+                    {
+                        telemetry_times.clear();
+                    }
+                    telemetry_times.push_back(now);
+                    if telemetry_times.len() > TELEMETRY_TPS_WINDOW + 1 {
+                        telemetry_times.pop_front();
+                    }
+                    let win_tokens = telemetry_times.len().saturating_sub(1);
+                    let win_dt = telemetry_times
+                        .front()
+                        .map_or(0.0, |t0| now.duration_since(*t0).as_secs_f64());
+                    let instant_tps = if win_tokens > 0 && win_dt > 1e-6 {
+                        win_tokens as f64 / win_dt
                     } else {
                         0.0
                     };
@@ -625,6 +679,9 @@ impl Rwkv7ChatSession<'_> {
                 })?;
                 last_match = self.rosa.push(pred_u32);
                 self.total_tokens_seen = self.total_tokens_seen.saturating_add(1);
+                if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+                    break;
+                }
                 let hit_stop = emit_token(
                     pred,
                     &mut recent,
@@ -634,7 +691,9 @@ impl Rwkv7ChatSession<'_> {
                     &mut generated_tokens,
                     &mut stopped_on_marker,
                 )?;
-                if let Some(cb) = on_telemetry.as_deref_mut() {
+                let telemetry_on = telemetry_enabled
+                    .is_none_or(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
+                if let Some(cb) = if telemetry_on { on_telemetry.as_deref_mut() } else { None } {
                     let n_layers = self.model.cfg.n_layers;
                     let n_heads = self.model.cfg.d_model / self.model.cfg.head_dim.max(1);
                     let head_energies = self.state.head_rms_energies(
@@ -659,9 +718,23 @@ impl Rwkv7ChatSession<'_> {
                             .map(|tid| String::from_utf8_lossy(self.model.tok_trie.token(tid)).into_owned())
                             .unwrap_or_default()
                     });
-                    let elapsed_s = telemetry_t0.elapsed().as_secs_f64();
-                    let instant_tps = if elapsed_s > 1e-6 {
-                        generated_tokens as f64 / elapsed_s
+                    let now = std::time::Instant::now();
+                    if telemetry_times
+                        .back()
+                        .is_some_and(|prev| now.duration_since(*prev).as_secs_f64() > 1.5)
+                    {
+                        telemetry_times.clear();
+                    }
+                    telemetry_times.push_back(now);
+                    if telemetry_times.len() > TELEMETRY_TPS_WINDOW + 1 {
+                        telemetry_times.pop_front();
+                    }
+                    let win_tokens = telemetry_times.len().saturating_sub(1);
+                    let win_dt = telemetry_times
+                        .front()
+                        .map_or(0.0, |t0| now.duration_since(*t0).as_secs_f64());
+                    let instant_tps = if win_tokens > 0 && win_dt > 1e-6 {
+                        win_tokens as f64 / win_dt
                     } else {
                         0.0
                     };

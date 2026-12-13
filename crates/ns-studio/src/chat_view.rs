@@ -9,14 +9,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 
-use crate::state::{ChatMessage, MessageRole, StudioView};
+use crate::state::{ChatMessage, MessageRole, StudioView, ViewMode};
 
 impl StudioView {
-    pub(crate) fn render_chat_pane(
-        &self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    pub(crate) fn render_chat_pane(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let bg_user = theme.secondary;
         let bg_assistant = theme.muted;
@@ -24,8 +20,9 @@ impl StudioView {
         let fg_muted = theme.muted_foreground;
         let radius = theme.radius;
         let danger = theme.danger;
+        let is_solo_chat = matches!(self.view_mode, ViewMode::Chat);
 
-        let messages_content = if self.messages.is_empty() {
+        let messages_inner = if self.messages.is_empty() {
             v_flex()
                 .flex_1()
                 .items_center()
@@ -34,15 +31,15 @@ impl StudioView {
                 .p_6()
                 .child(
                     div()
-                        .text_sm()
+                        .text_base()
                         .font_semibold()
-                        .child("RWKV-7 1.5B + ROSA-Speculative"),
+                        .child("RWKV-7 1.5B + ROSA"),
                 )
                 .child(
                     div()
                         .text_xs()
                         .text_color(fg_muted)
-                        .child("Envie uma mensagem abaixo. As respostas sao renderizadas em Markdown nativo e voce pode inspecionar o estado WKV-7 24×32 ao lado."),
+                        .child("Converse normalmente abaixo. Alternar para 'Dividido' ou 'Raio-X' no topo abre a telemetria neural ao vivo, mesmo durante a resposta."),
                 )
                 .into_any_element()
         } else {
@@ -64,10 +61,7 @@ impl StudioView {
                             .w_full()
                             .min_w_0()
                             .text_sm()
-                            .child(
-                                TextView::markdown(("msg-md", msg.id), msg.content.clone())
-                                    .selectable(true),
-                            )
+                            .child(TextView::markdown(("msg-md", msg.id), msg.content.clone()).selectable(true))
                             .into_any_element()
                     } else {
                         div()
@@ -89,7 +83,7 @@ impl StudioView {
                     card = if matches!(msg.role, MessageRole::Assistant) {
                         card.w_full()
                     } else {
-                        card.max_w(relative(0.88))
+                        card.max_w(relative(0.85))
                     };
 
                     card = card
@@ -103,7 +97,12 @@ impl StudioView {
                         .child(body_element);
 
                     if let Some(meta) = &msg.meta {
-                        card = card.child(div().text_xs().text_color(fg_muted).child(meta.clone()));
+                        card = card.child(
+                            div()
+                                .text_xs()
+                                .text_color(fg_muted)
+                                .child(meta.clone()),
+                        );
                     }
 
                     let row = h_flex().w_full();
@@ -114,6 +113,55 @@ impl StudioView {
                     }
                 }))
                 .into_any_element()
+        };
+
+        let messages_content = if is_solo_chat {
+            h_flex()
+                .w_full()
+                .justify_center()
+                .child(div().w_full().max_w(px(880.0)).min_w_0().child(messages_inner))
+                .into_any_element()
+        } else {
+            messages_inner
+        };
+
+        let action_button = if self.is_generating {
+            Button::new("btn-stop")
+                .danger()
+                .label(if self.is_stopping { "Parando..." } else { "Parar" })
+                .disabled(self.is_stopping)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.stop_generation(cx);
+                }))
+        } else {
+            Button::new("btn-send")
+                .primary()
+                .label("Enviar")
+                .disabled(self.is_loading)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.submit_prompt(window, cx);
+                }))
+        };
+
+        let composer_row = h_flex()
+            .w_full()
+            .gap_2()
+            .child(div().flex_1().min_w_0().child(Input::new(&self.input)))
+            .child(action_button);
+
+        let composer_container = if is_solo_chat {
+            h_flex()
+                .w_full()
+                .justify_center()
+                .p_3()
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .child(div().w_full().max_w(px(880.0)).min_w_0().child(composer_row))
+        } else {
+            composer_row
+                .p_3()
+                .border_t_1()
+                .border_color(cx.theme().border)
         };
 
         v_flex()
@@ -130,27 +178,6 @@ impl StudioView {
                     .overflow_y_scrollbar()
                     .child(messages_content),
             )
-            .child(
-                h_flex()
-                    .w_full()
-                    .p_3()
-                    .gap_2()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.input)))
-                    .child(
-                        Button::new("btn-send")
-                            .primary()
-                            .label(if self.is_generating {
-                                "Gerando..."
-                            } else {
-                                "Enviar"
-                            })
-                            .disabled(self.is_loading || self.is_generating)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.submit_prompt(window, cx);
-                            })),
-                    ),
-            )
+            .child(composer_container)
     }
 }

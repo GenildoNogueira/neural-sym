@@ -1,4 +1,6 @@
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Duration;
 
@@ -83,6 +85,7 @@ pub struct StudioView {
     pub dark_mode: bool,
     pub is_loading: bool,
     pub is_generating: bool,
+    pub is_stopping: bool,
     pub status_text: String,
     pub model_info: Option<ModelInfo>,
     pub latest_snapshot: Option<LiveStepSnapshot>,
@@ -94,6 +97,8 @@ pub struct StudioView {
     pub total_tokens_seen: usize,
     cmd_tx: Sender<EngineCommand>,
     evt_rx: Receiver<EngineEvent>,
+    cancel_flag: Arc<AtomicBool>,
+    telemetry_active: Arc<AtomicBool>,
     _subscriptions: Vec<Subscription>,
     _poll_task: Task<()>,
 }
@@ -104,7 +109,8 @@ impl StudioView {
             InputState::new(window, cx).placeholder("Digite uma mensagem e pressione Enter...")
         });
 
-        let handle = spawn_engine(model_dir.clone());
+        let initial_mode = ViewMode::Chat;
+        let handle = spawn_engine(model_dir.clone(), !matches!(initial_mode, ViewMode::Chat));
 
         let sub = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
@@ -132,13 +138,14 @@ impl StudioView {
             messages: Vec::new(),
             next_msg_id: 1,
             next_tok_id: 1,
-            view_mode: ViewMode::Split,
+            view_mode: initial_mode,
             heatmap_metric: HeatmapMetric::Delta,
             no_think: true,
             greedy: false,
             dark_mode: true,
             is_loading: true,
             is_generating: false,
+            is_stopping: false,
             status_text: format!("Carregando {model_dir}..."),
             model_info: None,
             latest_snapshot: None,
@@ -150,6 +157,8 @@ impl StudioView {
             total_tokens_seen: 0,
             cmd_tx: handle.tx,
             evt_rx: handle.rx,
+            cancel_flag: handle.cancel,
+            telemetry_active: handle.telemetry_active,
             _subscriptions: vec![sub],
             _poll_task: poll_task,
         }
@@ -159,6 +168,13 @@ impl StudioView {
         let id = self.next_msg_id;
         self.next_msg_id = self.next_msg_id.saturating_add(1);
         id
+    }
+
+    pub fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        self.view_mode = mode;
+        self.telemetry_active
+            .store(!matches!(mode, ViewMode::Chat), Ordering::Relaxed);
+        cx.notify();
     }
 
     pub fn submit_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -192,19 +208,29 @@ impl StudioView {
         });
 
         self.is_generating = true;
+        self.is_stopping = false;
         self.rosa_accepted_turn = 0;
         self.normal_steps_turn = 0;
         self.status_text = "Inferencia em andamento...".to_owned();
+        self.telemetry_active
+            .store(!matches!(self.view_mode, ViewMode::Chat), Ordering::Relaxed);
 
-        let telemetry_enabled = !matches!(self.view_mode, ViewMode::Chat);
         let _ = self.cmd_tx.send(EngineCommand::Send {
             prompt: trimmed,
             no_think: self.no_think,
             greedy: self.greedy,
-            max_tokens: 384,
-            telemetry_enabled,
         });
         self.chat_scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
+    pub fn stop_generation(&mut self, cx: &mut Context<Self>) {
+        if !self.is_generating || self.is_stopping {
+            return;
+        }
+        self.is_stopping = true;
+        self.cancel_flag.store(true, Ordering::Relaxed);
+        self.status_text = "Parando geracao...".to_owned();
         cx.notify();
     }
 
@@ -272,7 +298,7 @@ impl StudioView {
                             last.content.push_str(&chunk);
                         }
                     }
-                    self.chat_scroll.scroll_to_bottom();
+        self.chat_scroll.scroll_to_bottom();
                 }
                 EngineEvent::Telemetry(snap) => {
                     match snap.origin {
@@ -296,18 +322,22 @@ impl StudioView {
                         origin: snap.origin,
                     });
 
-                    if self.tps_history.len() >= MAX_TPS_SAMPLES {
-                        self.tps_history.pop_front();
+                    if snap.instant_tps > 0.0 {
+                        if self.tps_history.len() >= MAX_TPS_SAMPLES {
+                            self.tps_history.pop_front();
+                        }
+                        self.tps_history.push_back(TpsSample {
+                            tps: snap.instant_tps,
+                            origin: snap.origin,
+                        });
                     }
-                    self.tps_history.push_back(TpsSample {
-                        tps: snap.instant_tps,
-                        origin: snap.origin,
-                    });
 
-                    self.status_text = format!(
-                        "Gerando · {:.1} tok/s · ROSA {} / Normal {}",
-                        snap.instant_tps, self.rosa_accepted_turn, self.normal_steps_turn,
-                    );
+                    if !self.is_stopping {
+                        self.status_text = format!(
+                            "Gerando · {:.1} tok/s · ROSA {} / Normal {}",
+                            snap.instant_tps, self.rosa_accepted_turn, self.normal_steps_turn,
+                        );
+                    }
                     self.latest_snapshot = Some(snap);
                 }
                 EngineEvent::TurnDone {
@@ -317,8 +347,10 @@ impl StudioView {
                     total_tokens_seen,
                     state_bytes,
                     ffn_sparsity,
+                    stopped_by_user,
                 } => {
                     self.is_generating = false;
+                    self.is_stopping = false;
                     self.total_tokens_seen = total_tokens_seen;
                     self.last_ffn_sparsity = ffn_sparsity;
                     let tps = if elapsed_ms > 0.0 {
@@ -329,8 +361,9 @@ impl StudioView {
                     let skip_str = ffn_sparsity
                         .map(|r| format!(" · FFN skip {:.1}%", r * 100.0))
                         .unwrap_or_default();
+                    let stop_str = if stopped_by_user { " · interrompido" } else { "" };
                     let meta = format!(
-                        "prompt {prompt_tokens} tok · gen {generated_tokens} tok · {tps:.1} tok/s ({elapsed_ms:.0} ms){skip_str}"
+                        "prompt {prompt_tokens} tok · gen {generated_tokens} tok · {tps:.1} tok/s ({elapsed_ms:.0} ms){skip_str}{stop_str}"
                     );
                     if let Some(last) = self.messages.last_mut() {
                         if matches!(last.role, MessageRole::Assistant) {
@@ -338,7 +371,8 @@ impl StudioView {
                         }
                     }
                     self.status_text = format!(
-                        "Pronto · {tps:.1} tok/s · estado O(1): {:.1} KiB",
+                        "{} · {tps:.1} tok/s · estado O(1): {:.1} KiB",
+                        if stopped_by_user { "Interrompido" } else { "Pronto" },
                         state_bytes as f64 / 1024.0
                     );
                 }
@@ -350,6 +384,7 @@ impl StudioView {
                 }
                 EngineEvent::Error(err) => {
                     self.is_generating = false;
+                    self.is_stopping = false;
                     self.status_text = format!("Erro: {err}");
                     let id = self.alloc_msg_id();
                     self.messages.push(ChatMessage {
@@ -372,8 +407,7 @@ impl StudioView {
             let btn = Button::new(id).small().label(label);
             let btn = if active { btn.primary() } else { btn.ghost() };
             btn.on_click(cx.listener(move |this, _, _, cx| {
-                this.view_mode = target;
-                cx.notify();
+                this.set_view_mode(target, cx);
             }))
         };
 
@@ -493,25 +527,30 @@ impl Render for StudioView {
                 .flex_1()
                 .min_h_0()
                 .w_full()
+                .overflow_hidden()
                 .child(self.render_chat_pane(window, cx)),
             ViewMode::XRay => h_flex()
                 .items_stretch()
                 .flex_1()
                 .min_h_0()
                 .w_full()
+                .overflow_hidden()
                 .child(self.render_xray_pane(cx)),
             ViewMode::Split => h_flex()
                 .items_stretch()
                 .flex_1()
                 .min_h_0()
                 .w_full()
+                .overflow_hidden()
                 .child(
                     div()
                         .flex()
                         .flex_col()
-                        .flex_1()
+                        .w_1_2()
+                        .h_full()
                         .min_w_0()
                         .min_h_0()
+                        .overflow_hidden()
                         .border_r_1()
                         .border_color(cx.theme().border)
                         .child(self.render_chat_pane(window, cx)),
@@ -520,15 +559,18 @@ impl Render for StudioView {
                     div()
                         .flex()
                         .flex_col()
-                        .flex_1()
+                        .w_1_2()
+                        .h_full()
                         .min_w_0()
                         .min_h_0()
+                        .overflow_hidden()
                         .child(self.render_xray_pane(cx)),
                 ),
         };
 
         v_flex()
             .size_full()
+            .overflow_hidden()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(self.render_toolbar(cx))

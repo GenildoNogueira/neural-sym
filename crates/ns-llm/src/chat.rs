@@ -10,7 +10,7 @@ pub struct ChatSamplingConfig {
     pub top_p: f32,
     /// Penalidade leve de presença sobre os últimos tokens gerados para evitar loops (ex.: `0.3`).
     pub presence_penalty: f32,
-    /// Limite máximo de tokens emitidos por resposta.
+    /// Limite máximo de tokens emitidos por resposta (`0` = sem limite).
     pub max_new_tokens: usize,
 }
 
@@ -74,7 +74,7 @@ impl ChatRng {
 }
 
 /// Decodificador incremental UTF-8: retém bytes incompletos de acentos (ex.: `ç`, `ã`, `é`)
-/// até fechar um codepoint válido, impedindo `` no streaming do terminal.
+/// até fechar um codepoint válido, impedindo caracteres quebrados no streaming.
 #[derive(Debug, Default)]
 pub(crate) struct Utf8StreamBuffer {
     pending: Vec<u8>,
@@ -94,7 +94,6 @@ impl Utf8StreamBuffer {
                 Err(err) => {
                     let valid_up_to = err.valid_up_to();
                     if valid_up_to > 0 {
-                        // Seguro: `..valid_up_to` é garantidamente UTF-8 válido.
                         out.push_str(
                             std::str::from_utf8(&self.pending[..valid_up_to]).unwrap_or_default(),
                         );
@@ -109,6 +108,7 @@ impl Utf8StreamBuffer {
                 }
             }
         }
+        out
     }
 
     pub(crate) fn flush_lossy(&mut self) -> String {
@@ -133,8 +133,6 @@ pub(crate) fn sample_logits(
     }
 
     if cfg.presence_penalty > 0.0 {
-        // Penalidade de *presença*: aplicada uma única vez por token distinto da janela
-        // (sem acumular por repetição, o que a transformaria em penalidade de frequência).
         let mut seen: Vec<usize> = recent_tokens.iter().copied().collect();
         seen.sort_unstable();
         seen.dedup();
@@ -159,7 +157,6 @@ pub(crate) fn sample_logits(
         return 0;
     }
 
-    // Mantém apenas os candidatos relevantes (top-64) para nucleus sampling em O(V) sem ordenar V inteiro
     const TOP_K_CAP: usize = 64;
     let mut top: Vec<(usize, f32)> = Vec::with_capacity(TOP_K_CAP + 1);
     let mut min_top_val = f32::NEG_INFINITY;
@@ -197,7 +194,11 @@ pub(crate) fn sample_logits(
         return top.first().map_or(0, |&(idx, _)| idx);
     }
 
-    let top_p = cfg.top_p.clamp(0.05, 1.0);
+    let top_p = if cfg.top_p.is_finite() {
+        cfg.top_p.clamp(0.05, 1.0)
+    } else {
+        0.85
+    };
     let mut cum = 0.0_f32;
     let mut cutoff = probs.len();
     for (i, (_, p)) in probs.iter_mut().enumerate() {

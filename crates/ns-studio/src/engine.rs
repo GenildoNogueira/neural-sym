@@ -1,4 +1,6 @@
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::Instant;
@@ -7,14 +9,14 @@ use ns_llm::ChatSamplingConfig;
 use ns_llm::rwkv7::Rwkv7Llm;
 use ns_llm::telemetry::LiveStepSnapshot;
 
+const SYSTEM_PROMPT: &str = "You are a helpful, clear, and direct AI assistant. Answer the user naturally in the same language they use.";
+
 #[derive(Debug, Clone)]
 pub enum EngineCommand {
     Send {
         prompt: String,
         no_think: bool,
         greedy: bool,
-        max_tokens: usize,
-        telemetry_enabled: bool,
     },
     Reset,
 }
@@ -40,6 +42,7 @@ pub enum EngineEvent {
         total_tokens_seen: usize,
         state_bytes: usize,
         ffn_sparsity: Option<f64>,
+        stopped_by_user: bool,
     },
     ResetDone {
         state_bytes: usize,
@@ -50,11 +53,18 @@ pub enum EngineEvent {
 pub struct EngineHandle {
     pub tx: Sender<EngineCommand>,
     pub rx: Receiver<EngineEvent>,
+    pub cancel: Arc<AtomicBool>,
+    pub telemetry_active: Arc<AtomicBool>,
 }
 
-pub fn spawn_engine(model_dir: String) -> EngineHandle {
+pub fn spawn_engine(model_dir: String, initial_telemetry: bool) -> EngineHandle {
     let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCommand>();
     let (evt_tx, evt_rx) = mpsc::channel::<EngineEvent>();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let telemetry_active = Arc::new(AtomicBool::new(initial_telemetry));
+
+    let cancel_worker = Arc::clone(&cancel);
+    let telemetry_worker = Arc::clone(&telemetry_active);
 
     thread::spawn(move || {
         let path = PathBuf::from(&model_dir);
@@ -71,8 +81,7 @@ pub fn spawn_engine(model_dir: String) -> EngineHandle {
         };
         let load_ms = t0.elapsed().as_secs_f64() * 1_000.0;
 
-        let sys_prompt = "You are a helpful, clear, and direct AI assistant. Answer the user naturally in the same language they use.";
-        let mut session = match model.start_chat(Some(sys_prompt)) {
+        let mut session = match model.start_chat(Some(SYSTEM_PROMPT)) {
             Ok(s) => s,
             Err(err) => {
                 let _ = evt_tx.send(EngineEvent::LoadError(format!(
@@ -97,50 +106,49 @@ pub fn spawn_engine(model_dir: String) -> EngineHandle {
 
         while let Ok(cmd) = cmd_rx.recv() {
             match cmd {
-                EngineCommand::Reset => match session.reset(None) {
-                    Ok(()) => {
-                        let _ = evt_tx.send(EngineEvent::ResetDone {
-                            state_bytes: session.state_bytes(),
-                        });
+                EngineCommand::Reset => {
+                    cancel_worker.store(false, Ordering::Relaxed);
+                    match session.reset(Some(SYSTEM_PROMPT)) {
+                        Ok(()) => {
+                            let _ = evt_tx.send(EngineEvent::ResetDone {
+                                state_bytes: session.state_bytes(),
+                            });
+                        }
+                        Err(err) => {
+                            let _ = evt_tx.send(EngineEvent::Error(err.to_string()));
+                        }
                     }
-                    Err(err) => {
-                        let _ = evt_tx.send(EngineEvent::Error(err.to_string()));
-                    }
-                },
+                }
                 EngineCommand::Send {
                     prompt,
                     no_think,
                     greedy,
-                    max_tokens,
-                    telemetry_enabled,
                 } => {
+                    cancel_worker.store(false, Ordering::Relaxed);
                     session.set_no_think(no_think);
+
                     let mut sampling = ChatSamplingConfig::default();
-                    sampling.max_new_tokens = max_tokens.max(1);
-                    sampling.presence_penalty = 0.25;
+                    sampling.max_new_tokens = 0; // sem limite artificial
                     if greedy {
                         sampling.temperature = 0.0;
                     }
 
                     let tx_chunk = evt_tx.clone();
-                    let res = if telemetry_enabled {
-                        let tx_tel = evt_tx.clone();
-                        session.send_message_streaming_with_telemetry(
-                            &prompt,
-                            sampling,
-                            move |chunk| {
-                                let _ = tx_chunk.send(EngineEvent::TokenChunk(chunk.to_owned()));
-                            },
-                            move |snap| {
-                                let _ = tx_tel.send(EngineEvent::Telemetry(snap));
-                            },
-                        )
-                    } else {
-                        session.send_message_streaming(&prompt, sampling, move |chunk| {
+                    let tx_tel = evt_tx.clone();
+                    let res = session.send_message_streaming_controlled(
+                        &prompt,
+                        sampling,
+                        Some(cancel_worker.as_ref()),
+                        Some(telemetry_worker.as_ref()),
+                        move |chunk| {
                             let _ = tx_chunk.send(EngineEvent::TokenChunk(chunk.to_owned()));
-                        })
-                    };
+                        },
+                        move |snap| {
+                            let _ = tx_tel.send(EngineEvent::Telemetry(snap));
+                        },
+                    );
 
+                    let stopped_by_user = cancel_worker.swap(false, Ordering::Relaxed);
                     match res {
                         Ok(stats) => {
                             let _ = evt_tx.send(EngineEvent::TurnDone {
@@ -150,6 +158,7 @@ pub fn spawn_engine(model_dir: String) -> EngineHandle {
                                 total_tokens_seen: session.total_tokens_seen(),
                                 state_bytes: stats.state_bytes,
                                 ffn_sparsity: stats.ffn_sparsity_ratio,
+                                stopped_by_user,
                             });
                         }
                         Err(err) => {
@@ -164,5 +173,7 @@ pub fn spawn_engine(model_dir: String) -> EngineHandle {
     EngineHandle {
         tx: cmd_tx,
         rx: evt_rx,
+        cancel,
+        telemetry_active,
     }
 }
