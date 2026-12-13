@@ -312,7 +312,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // =========================================================================
-    // EXPERIMENTO 1: NIAH ("Agulha no Palheiro") — Sem ROSA vs. Com ROSA-Bias
+    // EXPERIMENTO 1: NIAH com vies de logits (NAO lossless) ("Agulha no Palheiro") — Sem ROSA vs. Com ROSA-Bias
     // =========================================================================
     let niah_prompt = build_niah_prompt();
     let niah_ids = model.tok_trie().greedy_tokenize(niah_prompt.as_bytes());
@@ -354,7 +354,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let spec_ids = model.tok_trie().greedy_tokenize(spec_prompt.as_bytes());
     println!("=========================================================================");
     println!(
-        "EXPERIMENTO 2: ROSA-Speculative Decoding via chunk4 (prompt = {} tokens)",
+        "EXPERIMENTO 2: ROSA-Speculative Decoding via chunk4 (lossless) (prompt = {} tokens)",
         spec_ids.len()
     );
     println!("=========================================================================");

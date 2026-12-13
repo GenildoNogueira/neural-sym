@@ -18,10 +18,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    let model_name = model_path
+        .file_name()
+        .map_or_else(|| "RWKV-7".to_owned(), |n| n.to_string_lossy().into_owned());
     let t_load = Instant::now();
     let model = Rwkv7Llm::load_dir(&model_path)?;
     println!(
-        "RWKV-7 1.5B carregado de {} em {:.2} ms ({:.2} MiB | estado O(1): {:.1} KiB)",
+        "{} carregado de {} em {:.2} ms ({:.2} MiB | estado O(1): {:.1} KiB)",
+        model_name,
         model_path.display(),
         t_load.elapsed().as_secs_f64() * 1_000.0,
         model.total_weight_bytes() as f64 / (1024.0 * 1024.0),

@@ -13,6 +13,7 @@ pub mod chat;
 pub mod nsq4;
 pub mod quant;
 pub mod rosa;
+pub mod telemetry;
 #[cfg(feature = "custom-rwkv")]
 pub mod rwkv7;
 #[cfg(feature = "custom-rwkv")]

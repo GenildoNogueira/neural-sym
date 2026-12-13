@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::chat::{ChatRng, ChatSamplingConfig, ChatTurnStats, Utf8StreamBuffer, sample_logits};
 use crate::error::LlmError;
+use crate::telemetry::{LiveStepSnapshot, TokenOrigin, extract_top_tokens};
 use crate::isa::{Expect, Op, Sym, decode_one, expect};
 use crate::isa_bank::{
     NeuralEntityBank, SlotFilter, extract_prompt_entities, find_entity_token_span,
@@ -343,7 +344,35 @@ impl Rwkv7ChatSession<'_> {
         &mut self,
         user_message: &str,
         sampling: ChatSamplingConfig,
+        on_chunk: F,
+    ) -> Result<ChatTurnStats, LlmError>
+    where
+        F: FnMut(&str),
+    {
+        self.send_message_streaming_inner(user_message, sampling, on_chunk, None)
+    }
+
+    /// Variante de `send_message_streaming` que emite um `LiveStepSnapshot` por token gerado.
+    pub fn send_message_streaming_with_telemetry<F, T>(
+        &mut self,
+        user_message: &str,
+        sampling: ChatSamplingConfig,
+        on_chunk: F,
+        mut on_telemetry: T,
+    ) -> Result<ChatTurnStats, LlmError>
+    where
+        F: FnMut(&str),
+        T: FnMut(LiveStepSnapshot),
+    {
+        self.send_message_streaming_inner(user_message, sampling, on_chunk, Some(&mut on_telemetry))
+    }
+
+    fn send_message_streaming_inner<F>(
+        &mut self,
+        user_message: &str,
+        sampling: ChatSamplingConfig,
         mut on_chunk: F,
+        mut on_telemetry: Option<&mut dyn FnMut(LiveStepSnapshot)>,
     ) -> Result<ChatTurnStats, LlmError>
     where
         F: FnMut(&str),
@@ -408,6 +437,8 @@ impl Rwkv7ChatSession<'_> {
         };
 
         let mut recent: VecDeque<usize> = VecDeque::with_capacity(64);
+        let telemetry_t0 = std::time::Instant::now();
+        let mut prev_head_energies: Option<Vec<f32>> = None;
         let mut utf8_buf = Utf8StreamBuffer::default();
         let mut reply_accum = String::with_capacity(256);
         let mut emitted_len = 0_usize;
@@ -495,6 +526,54 @@ impl Rwkv7ChatSession<'_> {
                     &mut generated_tokens,
                     &mut stopped_on_marker,
                 )?;
+                if let Some(cb) = on_telemetry.as_deref_mut() {
+                    let n_layers = self.model.cfg.n_layers;
+                    let n_heads = self.model.cfg.d_model / self.model.cfg.head_dim.max(1);
+                    let head_energies = self.state.head_rms_energies(
+                        n_layers,
+                        n_heads,
+                        self.model.cfg.head_dim,
+                    );
+                    let head_deltas: Vec<f32> = match prev_head_energies.as_ref() {
+                        Some(prev) if prev.len() == head_energies.len() => head_energies
+                            .iter()
+                            .zip(prev.iter())
+                            .map(|(&cur, &old)| (cur - old).abs())
+                            .collect(),
+                        _ => vec![0.0_f32; head_energies.len()],
+                    };
+                    prev_head_energies = Some(head_energies.clone());
+                    let tok_text = TokenId::try_from(next_id)
+                        .map(|tid| String::from_utf8_lossy(self.model.tok_trie.token(tid)).into_owned())
+                        .unwrap_or_default();
+                    let top_tokens = extract_top_tokens(&self.logits_buf, 5, |id| {
+                        TokenId::try_from(id)
+                            .map(|tid| String::from_utf8_lossy(self.model.tok_trie.token(tid)).into_owned())
+                            .unwrap_or_default()
+                    });
+                    let elapsed_s = telemetry_t0.elapsed().as_secs_f64();
+                    let instant_tps = if elapsed_s > 1e-6 {
+                        generated_tokens as f64 / elapsed_s
+                    } else {
+                        0.0
+                    };
+                    cb(LiveStepSnapshot {
+                        step_index: generated_tokens,
+                        token_id: next_id,
+                        token_text: tok_text,
+                        origin: TokenOrigin::Normal,
+                        instant_tps,
+                        n_layers,
+                        n_heads,
+                        head_energies,
+                        head_deltas,
+                        top_tokens,
+                        rosa_tokens: self.rosa.history_len(),
+                        rosa_states: self.rosa.state_count(),
+                        state_bytes: self.state_bytes(),
+                        total_tokens_seen: self.total_tokens_seen,
+                    });
+                }
                 pending_tok = Some(next_id);
                 if stopped {
                     break;
@@ -555,6 +634,54 @@ impl Rwkv7ChatSession<'_> {
                     &mut generated_tokens,
                     &mut stopped_on_marker,
                 )?;
+                if let Some(cb) = on_telemetry.as_deref_mut() {
+                    let n_layers = self.model.cfg.n_layers;
+                    let n_heads = self.model.cfg.d_model / self.model.cfg.head_dim.max(1);
+                    let head_energies = self.state.head_rms_energies(
+                        n_layers,
+                        n_heads,
+                        self.model.cfg.head_dim,
+                    );
+                    let head_deltas: Vec<f32> = match prev_head_energies.as_ref() {
+                        Some(prev) if prev.len() == head_energies.len() => head_energies
+                            .iter()
+                            .zip(prev.iter())
+                            .map(|(&cur, &old)| (cur - old).abs())
+                            .collect(),
+                        _ => vec![0.0_f32; head_energies.len()],
+                    };
+                    prev_head_energies = Some(head_energies.clone());
+                    let tok_text = TokenId::try_from(pred)
+                        .map(|tid| String::from_utf8_lossy(self.model.tok_trie.token(tid)).into_owned())
+                        .unwrap_or_default();
+                    let top_tokens = extract_top_tokens(&self.logits_buf, 5, |id| {
+                        TokenId::try_from(id)
+                            .map(|tid| String::from_utf8_lossy(self.model.tok_trie.token(tid)).into_owned())
+                            .unwrap_or_default()
+                    });
+                    let elapsed_s = telemetry_t0.elapsed().as_secs_f64();
+                    let instant_tps = if elapsed_s > 1e-6 {
+                        generated_tokens as f64 / elapsed_s
+                    } else {
+                        0.0
+                    };
+                    cb(LiveStepSnapshot {
+                        step_index: generated_tokens,
+                        token_id: pred,
+                        token_text: tok_text,
+                        origin: TokenOrigin::RosaSpeculative,
+                        instant_tps,
+                        n_layers,
+                        n_heads,
+                        head_energies,
+                        head_deltas,
+                        top_tokens,
+                        rosa_tokens: self.rosa.history_len(),
+                        rosa_states: self.rosa.state_count(),
+                        state_bytes: self.state_bytes(),
+                        total_tokens_seen: self.total_tokens_seen,
+                    });
+                }
                 accepted_prefix.push(pred);
 
                 if hit_stop {
@@ -1589,6 +1716,39 @@ pub struct Rwkv7State {
 }
 
 impl Rwkv7State {
+    /// Calcula a norma RMS (energia) de cada cabeca WKV-7 (`n_layers * n_heads`).
+    #[must_use]
+    pub fn head_rms_energies(&self, n_layers: usize, n_heads: usize, head_dim: usize) -> Vec<f32> {
+        let head_len = head_dim.saturating_mul(head_dim);
+        let total_heads = n_layers.saturating_mul(n_heads);
+        let mut out = Vec::with_capacity(total_heads);
+        if head_len == 0 {
+            out.resize(total_heads, 0.0);
+            return out;
+        }
+        for layer_idx in 0..n_layers {
+            let Some(layer) = self.layers.get(layer_idx) else {
+                out.resize(out.len().saturating_add(n_heads), 0.0);
+                continue;
+            };
+            let slice: &[f32] = &layer.state_mat;
+            for h in 0..n_heads {
+                let start = h.saturating_mul(head_len);
+                let end = start.saturating_add(head_len).min(slice.len());
+                if start >= end {
+                    out.push(0.0);
+                    continue;
+                }
+                let mut sum_sq = 0.0_f32;
+                for &v in &slice[start..end] {
+                    sum_sq += v * v;
+                }
+                out.push((sum_sq / (end - start) as f32).sqrt());
+            }
+        }
+        out
+    }
+
     #[must_use]
     pub fn new(cfg: &Rwkv7Config) -> Self {
         let n_heads = cfg.d_model / cfg.head_dim.max(1);

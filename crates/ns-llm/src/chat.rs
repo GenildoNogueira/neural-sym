@@ -39,7 +39,7 @@ pub struct ChatTurnStats {
 impl ChatTurnStats {
     #[must_use]
     pub fn tokens_per_sec(&self) -> f64 {
-        if self.elapsed_ms <= 0.0 {
+        if !self.elapsed_ms.is_finite() || self.elapsed_ms <= 0.0 {
             return 0.0;
         }
         (self.generated_tokens as f64) / (self.elapsed_ms / 1_000.0)
@@ -83,21 +83,30 @@ pub(crate) struct Utf8StreamBuffer {
 impl Utf8StreamBuffer {
     pub(crate) fn push_bytes(&mut self, bytes: &[u8]) -> String {
         self.pending.extend_from_slice(bytes);
-        match std::str::from_utf8(&self.pending) {
-            Ok(valid) => {
-                let out = valid.to_owned();
-                self.pending.clear();
-                out
-            }
-            Err(err) => {
-                let valid_up_to = err.valid_up_to();
-                let out = String::from_utf8_lossy(&self.pending[..valid_up_to]).into_owned();
-                if let Some(invalid_len) = err.error_len() {
-                    self.pending.drain(..valid_up_to + invalid_len);
-                } else {
-                    self.pending.drain(..valid_up_to);
+        let mut out = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    self.pending.clear();
+                    break;
                 }
-                out
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        // Seguro: `..valid_up_to` é garantidamente UTF-8 válido.
+                        out.push_str(
+                            std::str::from_utf8(&self.pending[..valid_up_to]).unwrap_or_default(),
+                        );
+                    }
+                    if let Some(invalid_len) = err.error_len() {
+                        out.push('\u{FFFD}');
+                        self.pending.drain(..valid_up_to + invalid_len);
+                    } else {
+                        self.pending.drain(..valid_up_to);
+                        break;
+                    }
+                }
             }
         }
     }
@@ -136,12 +145,19 @@ pub(crate) fn sample_logits(
         }
     }
 
-    if cfg.temperature <= 1e-5 {
+    if !cfg.temperature.is_finite() || cfg.temperature <= 1e-5 {
         return argmax_logits(logits);
     }
 
     let inv_temp = 1.0 / cfg.temperature;
-    let max_logit = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let max_logit = logits
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(f32::NEG_INFINITY, f32::max);
+    if !max_logit.is_finite() {
+        return 0;
+    }
 
     // Mantém apenas os candidatos relevantes (top-64) para nucleus sampling em O(V) sem ordenar V inteiro
     const TOP_K_CAP: usize = 64;
@@ -149,6 +165,9 @@ pub(crate) fn sample_logits(
     let mut min_top_val = f32::NEG_INFINITY;
 
     for (idx, &val) in logits.iter().enumerate() {
+        if !val.is_finite() {
+            continue;
+        }
         if top.len() < TOP_K_CAP || val > min_top_val {
             top.push((idx, val));
             if top.len() > TOP_K_CAP {
@@ -200,7 +219,7 @@ pub(crate) fn sample_logits(
             return idx;
         }
     }
-    probs.first().map_or(0, |&(idx, _)| idx)
+    probs.last().map_or(0, |&(idx, _)| idx)
 }
 
 fn argmax_logits(logits: &[f32]) -> usize {

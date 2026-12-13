@@ -104,6 +104,12 @@ impl Default for RosaAutomaton {
 }
 
 impl RosaAutomaton {
+    /// Quantidade total de tokens indexados no automato ROSA.
+    #[must_use]
+    pub fn history_len(&self) -> usize {
+        self.tokens.len()
+    }
+
     /// Cria um autômato vazio pronto para receber tokens.
     #[must_use]
     pub fn new() -> Self {
@@ -371,13 +377,39 @@ pub struct RosaLogitBiasConfig {
 }
 
 impl Default for RosaLogitBiasConfig {
+    /// Desligado por padrao: o vies de logits NAO e lossless (altera a saida do modelo).
     fn default() -> Self {
+        Self::disabled()
+    }
+}
+
+impl RosaLogitBiasConfig {
+    /// Vies nulo: `bias_for_match_len` e `apply_to_logits` devolvem sempre 0.
+    #[must_use]
+    pub const fn disabled() -> Self {
+        Self {
+            min_match_len: 3,
+            base_bias: 0.0,
+            per_extra_token: 0.0,
+            max_bias: 0.0,
+        }
+    }
+
+    /// Valores dos experimentos NIAH/MQAR. Ligar explicitamente; nao e lossless.
+    #[must_use]
+    pub const fn experimental() -> Self {
         Self {
             min_match_len: 3,
             base_bias: 2.5,
             per_extra_token: 1.0,
             max_bias: 8.0,
         }
+    }
+
+    /// `true` se a configuracao pode alterar logits.
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.is_valid() && self.max_bias > 0.0 && (self.base_bias > 0.0 || self.per_extra_token > 0.0)
     }
 }
 
@@ -891,5 +923,25 @@ mod tests {
             assert!(!cfg.is_valid());
             assert_eq!(cfg.bias_for_match_len(10), 0.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod bias_default_tests {
+    use super::*;
+
+    #[test]
+    fn default_logit_bias_is_disabled_and_experimental_keeps_old_values() {
+        let off = RosaLogitBiasConfig::default();
+        assert!(!off.is_enabled());
+        let m = RosaMatch { token: 4, match_len: 50, end_pos: 10 };
+        let mut logits = [0.0_f32; 8];
+        assert_eq!(off.apply_to_logits(Some(m), &mut logits), 0.0);
+        assert!(logits.iter().all(|&v| v == 0.0));
+
+        let on = RosaLogitBiasConfig::experimental();
+        assert!(on.is_enabled());
+        assert_eq!(on.bias_for_match_len(3), 2.5);
+        assert_eq!(on.bias_for_match_len(100), 8.0);
     }
 }
