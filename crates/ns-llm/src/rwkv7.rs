@@ -518,9 +518,6 @@ impl Rwkv7ChatSession<'_> {
                 }
                 let mut safe_end = reply_accum.len().saturating_sub(STOP_TURN_MARKER.len());
                 while safe_end > *emitted_len && !reply_accum.is_char_boundary(safe_end) {
-            if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
-                break;
-            }
                     safe_end -= 1;
                 }
                 if safe_end > *emitted_len {
@@ -532,6 +529,9 @@ impl Rwkv7ChatSession<'_> {
         };
 
         while generated_tokens < max_new {
+            if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+                break;
+            }
             let rem = max_new - generated_tokens;
             let can_spec = pending_tok.is_some()
                 && rem >= 4
@@ -3919,7 +3919,7 @@ impl Rwkv7Llm {
             model: self,
             state,
             logits_buf: vec![0.0_f32; self.cfg.vocab_size].into_boxed_slice(),
-            rosa: RosaAutomaton::with_capacity(2048),
+            rosa: RosaAutomaton::with_capacity(2048).with_max_window(Some(4096)),
             rng: ChatRng::from_clock(),
             turn_count: 0,
             total_tokens_seen,
@@ -4137,15 +4137,39 @@ fn wkv7_head_step(
     for (i, (row, y_out)) in s_mat.chunks_exact_mut(n).zip(out_y.iter_mut()).enumerate() {
         let sa_i = dot_f32_lanes(row, kk);
         let v_i = v[i];
-        for (((s, &w), &ak), &kh) in row
+        let mut y_acc = [0.0_f32; 8];
+        let (r_chunks, r_rem) = row.as_chunks_mut::<8>();
+        let (w_chunks, w_rem) = w_decay.as_chunks::<8>();
+        let (ak_chunks, ak_rem) = ak_scratch.as_chunks::<8>();
+        let (kh_chunks, kh_rem) = k_hat.as_chunks::<8>();
+        let (q_chunks, q_rem) = r.as_chunks::<8>();
+
+        for ((((rc, wc), akc), khc), qc) in r_chunks
             .iter_mut()
-            .zip(w_decay)
-            .zip(ak_scratch.iter())
-            .zip(k_hat)
+            .zip(w_chunks)
+            .zip(ak_chunks)
+            .zip(kh_chunks)
+            .zip(q_chunks)
         {
-            *s = *s * w - sa_i * ak + v_i * kh;
+            for lane in 0..8 {
+                let up = rc[lane].mul_add(wc[lane], v_i * khc[lane] - sa_i * akc[lane]);
+                rc[lane] = up;
+                y_acc[lane] = up.mul_add(qc[lane], y_acc[lane]);
+            }
         }
-        *y_out = dot_f32_lanes(row, r);
+        let mut y_total: f32 = y_acc.iter().sum();
+        for ((((s, &w), &ak), &kh), &q) in r_rem
+            .iter_mut()
+            .zip(w_rem)
+            .zip(ak_rem)
+            .zip(kh_rem)
+            .zip(q_rem)
+        {
+            let up = s.mul_add(w, v_i * kh - sa_i * ak);
+            *s = up;
+            y_total = up.mul_add(q, y_total);
+        }
+        *y_out = y_total;
     }
 }
 

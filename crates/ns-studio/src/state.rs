@@ -300,7 +300,14 @@ impl StudioView {
                     }
         self.chat_scroll.scroll_to_bottom();
                 }
-                EngineEvent::Telemetry(snap) => {
+                EngineEvent::Telemetry(mut snap) => {
+                    if snap.head_deltas.iter().all(|&d| d == 0.0) {
+                        if let Some(prev) = &self.latest_snapshot {
+                            if prev.head_deltas.len() == snap.head_deltas.len() {
+                                snap.head_deltas.clone_from(&prev.head_deltas);
+                            }
+                        }
+                    }
                     match snap.origin {
                         TokenOrigin::Normal => {
                             self.normal_steps_turn = self.normal_steps_turn.saturating_add(1);

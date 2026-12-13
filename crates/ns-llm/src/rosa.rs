@@ -95,6 +95,7 @@ pub struct RosaAutomaton {
     states: Vec<SamState>,
     last: usize,
     max_walk: Option<usize>,
+    max_window: Option<usize>,
 }
 
 impl Default for RosaAutomaton {
@@ -131,6 +132,7 @@ impl RosaAutomaton {
             states,
             last: 0,
             max_walk: None,
+            max_window: None,
         }
     }
 
@@ -140,6 +142,26 @@ impl RosaAutomaton {
     pub const fn with_max_walk(mut self, max_walk: Option<usize>) -> Self {
         self.max_walk = max_walk;
         self
+    }
+
+    /// Define uma janela máxima fixa em tokens para garantir teto estrito de memória $O(1)$.
+    /// Ao atingir o limite, compacta o histórico mantendo a metade mais recente.
+    #[must_use]
+    pub const fn with_max_window(mut self, max_window: Option<usize>) -> Self {
+        self.max_window = max_window;
+        self
+    }
+
+    fn compact_to_half(&mut self, limit: usize) {
+        let keep = (limit / 2).max(1);
+        let start = self.tokens.len().saturating_sub(keep);
+        let tail: Vec<u32> = self.tokens[start..].to_vec();
+        let saved_window = self.max_window.take();
+        self.reset();
+        for tok in tail {
+            let _ = self.push(tok);
+        }
+        self.max_window = saved_window;
     }
 
     /// Reinicia o autômato reaproveitando a capacidade já alocada.
@@ -185,6 +207,11 @@ impl RosaAutomaton {
     /// Insere o próximo token `tok` no autômato e devolve a predição ROSA exata
     /// para a posição recém-inserida (ou `None` se nenhum sufixo apareceu antes).
     pub fn push(&mut self, tok: u32) -> Option<RosaMatch> {
+        if let Some(limit) = self.max_window {
+            if limit > 0 && self.tokens.len() >= limit {
+                self.compact_to_half(limit);
+            }
+        }
         let i = self.tokens.len();
         self.tokens.push(tok);
 
@@ -943,5 +970,31 @@ mod bias_default_tests {
         assert!(on.is_enabled());
         assert_eq!(on.bias_for_match_len(3), 2.5);
         assert_eq!(on.bias_for_match_len(100), 8.0);
+    }
+
+    #[test]
+    fn bounded_window_keeps_o1_memory_ceiling_over_100k_tokens() {
+        const WINDOW: usize = 2048;
+        let mut rosa = RosaAutomaton::with_capacity(WINDOW).with_max_window(Some(WINDOW));
+        for i in 0_u32..100_000 {
+            let tok = (i % 97) ^ ((i / 97) % 31);
+            let _ = rosa.push(tok);
+            assert!(rosa.len() <= WINDOW, "len {} excedeu janela {}", rosa.len(), WINDOW);
+            assert!(
+                rosa.state_count() <= 2 * WINDOW + 1,
+                "states {} excedeu teto {}",
+                rosa.state_count(),
+                2 * WINDOW + 1
+            );
+        }
+        // Ainda encontra padrões recentes após 100k tokens
+        for &tok in &[9001_u32, 9002, 9003, 9004] {
+            let _ = rosa.push(tok);
+        }
+        let _ = rosa.push(9001);
+        let _ = rosa.push(9002);
+        let m = rosa.push(9003).expect("deveria casar sufixo recente");
+        assert_eq!(m.token, 9004);
+        assert!(m.match_len >= 3);
     }
 }
