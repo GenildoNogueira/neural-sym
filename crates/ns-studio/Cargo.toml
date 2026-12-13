@@ -1,0 +1,11 @@
+[package]
+name = "ns-studio"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+gpui-kit = "0.13"
+ns-llm = { path = "../ns-llm", features = ["custom-rwkv"] }
+
+[lints]
+workspace = true
