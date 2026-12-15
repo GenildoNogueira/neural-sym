@@ -11,16 +11,49 @@ use gpui_kit::*;
 
 use crate::state::{ChatMessage, MessageRole, StudioView, ViewMode};
 
+/// Separa o bloco `<think>...</think>` da resposta final em Markdown.
+fn split_think_and_answer(content: &str, is_streaming_last: bool, no_think: bool) -> (Option<String>, String) {
+    if let Some(end_idx) = content.find("</think>") {
+        let raw_thought = content[..end_idx].trim_start();
+        let thought = raw_thought
+            .strip_prefix("<think>")
+            .or_else(|| raw_thought.strip_prefix('>'))
+            .unwrap_or(raw_thought)
+            .trim()
+            .to_owned();
+        let answer = content[end_idx + "</think>".len()..].trim_start().to_owned();
+        let thought_opt = if thought.is_empty() { None } else { Some(thought) };
+        return (thought_opt, answer);
+    }
+
+    let trimmed = content.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("<think>") {
+        return (Some(rest.trim().to_owned()), String::new());
+    }
+
+    // No RWKV-7 G1 com No-Think desligado, o prompt termina em `<think` e o primeiro token é `>`.
+    if is_streaming_last && !no_think {
+        if let Some(rest) = trimmed.strip_prefix('>') {
+            return (Some(rest.trim().to_owned()), String::new());
+        }
+    }
+
+    (None, content.to_owned())
+}
+
 impl StudioView {
     pub(crate) fn render_chat_pane(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let bg_user = theme.secondary;
         let bg_assistant = theme.muted;
+        let bg_thought = theme.background;
         let border_col = theme.border;
+        let accent_col = theme.primary;
         let fg_muted = theme.muted_foreground;
         let radius = theme.radius;
         let danger = theme.danger;
         let is_solo_chat = matches!(self.view_mode, ViewMode::Chat);
+        let last_msg_id = self.messages.last().map(|m| m.id);
 
         let messages_inner = if self.messages.is_empty() {
             v_flex()
@@ -54,15 +87,62 @@ impl StudioView {
                         MessageRole::System => ("Sistema", danger, false),
                     };
 
+                    let is_streaming_last = self.is_generating && last_msg_id == Some(msg.id);
+
                     let body_element = if msg.content.is_empty() {
                         div().text_sm().child("…").into_any_element()
                     } else if matches!(msg.role, MessageRole::Assistant) {
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .text_sm()
-                            .child(TextView::markdown(("msg-md", msg.id), msg.content.clone()).selectable(true))
-                            .into_any_element()
+                        let (thought_opt, answer) =
+                            split_think_and_answer(&msg.content, is_streaming_last, self.no_think);
+
+                        let mut stack = v_flex().w_full().min_w_0().gap_2();
+
+                        if let Some(thought) = thought_opt {
+                            let thought_title = if answer.is_empty() && is_streaming_last {
+                                "Pensando..."
+                            } else {
+                                "Pensamento"
+                            };
+                            stack = stack.child(
+                                v_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(radius)
+                                    .bg(bg_thought)
+                                    .border_1()
+                                    .border_color(border_col)
+                                    .border_l_2()
+                                    .border_color(accent_col)
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(fg_muted)
+                                            .child(thought_title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(fg_muted)
+                                            .child(thought),
+                                    ),
+                            );
+                        }
+
+                        if !answer.is_empty() {
+                            stack = stack.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .child(TextView::markdown(("msg-md", msg.id), answer.clone()).selectable(true)),
+                            );
+                        }
+
+                        stack.into_any_element()
                     } else {
                         div()
                             .text_sm()
