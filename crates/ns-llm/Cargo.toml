@@ -64,3 +64,11 @@ required-features = ["custom-rwkv"]
 [[example]]
 name = "matmul4_bench"
 required-features = ["custom-rwkv"]
+
+[[example]]
+name = "rust_code_bench"
+required-features = ["custom-rwkv"]
+
+[[example]]
+name = "openai_server"
+required-features = ["custom-rwkv"]
