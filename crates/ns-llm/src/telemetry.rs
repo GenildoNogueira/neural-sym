@@ -2,6 +2,8 @@
 //!
 //! Quando desativada (`None`), nao executa nenhuma alocacao nem calculo extra no hot path.
 
+use crate::wkv_probe::WkvProbeSnapshot;
+
 /// Candidato de token com logit bruto e probabilidade softmax real sobre o vocabulario.
 #[derive(Debug, Clone)]
 pub struct TopTokenProb {
@@ -40,6 +42,8 @@ pub struct LiveStepSnapshot {
     pub rosa_states: usize,
     pub state_bytes: usize,
     pub total_tokens_seen: usize,
+    /// Telemetria opcional da sonda WKV-7 em ponto fixo para 1 cabeca.
+    pub hw_probe: Option<WkvProbeSnapshot>,
 }
 
 /// Extrai os `k` maiores logits e suas probabilidades softmax exatas sobre todo o vocabulario.

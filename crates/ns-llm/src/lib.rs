@@ -14,6 +14,7 @@ pub mod nsq4;
 pub mod quant;
 pub mod rosa;
 pub mod telemetry;
+pub mod wkv_probe;
 #[cfg(feature = "custom-rwkv")]
 pub mod rwkv7;
 #[cfg(feature = "custom-rwkv")]

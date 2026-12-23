@@ -207,10 +207,11 @@ impl RosaAutomaton {
     /// Insere o próximo token `tok` no autômato e devolve a predição ROSA exata
     /// para a posição recém-inserida (ou `None` se nenhum sufixo apareceu antes).
     pub fn push(&mut self, tok: u32) -> Option<RosaMatch> {
-        if let Some(limit) = self.max_window {
-            if limit > 0 && self.tokens.len() >= limit {
-                self.compact_to_half(limit);
-            }
+        if let Some(limit) = self.max_window
+            && limit > 0
+            && self.tokens.len() >= limit
+        {
+            self.compact_to_half(limit);
         }
         let i = self.tokens.len();
         self.tokens.push(tok);

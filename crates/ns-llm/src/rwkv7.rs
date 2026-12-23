@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::chat::{ChatRng, ChatSamplingConfig, ChatTurnStats, Utf8StreamBuffer, sample_logits};
 use crate::error::LlmError;
 use crate::telemetry::{LiveStepSnapshot, TokenOrigin, extract_top_tokens};
+use crate::wkv_probe::{ProbeControl, WkvProbeSnapshot, WkvProbeTap, WkvProbeTracker};
 use crate::isa::{Expect, Op, Sym, decode_one, expect};
 use crate::isa_bank::{
     NeuralEntityBank, SlotFilter, extract_prompt_entities, find_entity_token_span,
@@ -305,14 +306,24 @@ impl Rwkv7ChatSession<'_> {
         self.no_think = no_think;
     }
 
+    /// Anexa um controle atomico lock-free para a sonda WKV-7 em ponto fixo.
+    pub fn set_probe_control(
+        &mut self,
+        control: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
+    ) {
+        self.state.set_probe_control(control);
+    }
+
     /// Zera o estado recorrente O(1), iniciando uma conversa nova sem recarregar o modelo.
     ///
     /// # Errors
     ///
     /// Retorna [`LlmError::Inference`] se o re-ancoramento inicial falhar.
     pub fn reset(&mut self, system_prompt: Option<&str>) -> Result<(), LlmError> {
+        let saved_probe_ctrl = self.state.probe_control();
         let fresh = self.model.start_chat(system_prompt)?;
         self.state = fresh.state;
+        self.state.set_probe_control(saved_probe_ctrl);
         self.rosa = fresh.rosa;
         self.turn_count = 0;
         self.ends_with_blank_line = false;
@@ -626,6 +637,7 @@ impl Rwkv7ChatSession<'_> {
                         rosa_states: self.rosa.state_count(),
                         state_bytes: self.state_bytes(),
                         total_tokens_seen: self.total_tokens_seen,
+                        hw_probe: self.state.probe_single_snapshot(),
                     });
                 }
                 pending_tok = Some(next_id);
@@ -753,6 +765,7 @@ impl Rwkv7ChatSession<'_> {
                         rosa_states: self.rosa.state_count(),
                         state_bytes: self.state_bytes(),
                         total_tokens_seen: self.total_tokens_seen,
+                        hw_probe: self.state.probe_chunk4_snapshot(step),
                     });
                 }
                 accepted_prefix.push(pred);
@@ -1786,6 +1799,8 @@ pub struct Rwkv7State {
     pub active_ffn_cols: u64,
     pub total_ffn_bytes: u64,
     pub read_ffn_bytes: u64,
+    probe_control: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
+    probe: Option<WkvProbeTracker>,
 }
 
 impl Rwkv7State {
@@ -1837,7 +1852,69 @@ impl Rwkv7State {
             active_ffn_cols: 0,
             total_ffn_bytes: 0,
             read_ffn_bytes: 0,
+            probe_control: None,
+            probe: None,
         }
+    }
+
+    pub fn set_probe_control(
+        &mut self,
+        control: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
+    ) {
+        self.probe_control = control;
+        if self.probe_control.is_none() {
+            self.probe = None;
+        }
+    }
+
+    #[must_use]
+    pub fn probe_control(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicU32>> {
+        self.probe_control.clone()
+    }
+
+    #[must_use]
+    pub fn probe_single_snapshot(&self) -> Option<WkvProbeSnapshot> {
+        self.probe.as_ref().and_then(WkvProbeTracker::last_single)
+    }
+
+    #[must_use]
+    pub fn probe_chunk4_snapshot(&self, slot: usize) -> Option<WkvProbeSnapshot> {
+        self.probe.as_ref().and_then(|p| p.last_chunk4(slot))
+    }
+
+    fn sync_probe_from_control(&mut self, n_layers: usize, n_heads: usize, head_dim: usize) {
+        let Some(atom) = self.probe_control.as_ref() else {
+            return;
+        };
+        let ctrl = ProbeControl::unpack(atom.load(std::sync::atomic::Ordering::Relaxed));
+        if !ctrl.is_enabled() || n_layers == 0 || n_heads == 0 || head_dim == 0 {
+            self.probe = None;
+            return;
+        }
+        let layer_ix = ctrl.layer_ix().min(n_layers.saturating_sub(1));
+        let head_ix = ctrl.head_ix().min(n_heads.saturating_sub(1));
+        let already_synced = self.probe.as_ref().is_some_and(|p| {
+            p.matches_config(layer_ix, head_ix, ctrl.format(), ctrl.reset_gen())
+        });
+        if already_synced {
+            return;
+        }
+        let mut tracker = WkvProbeTracker::new(
+            layer_ix,
+            head_ix,
+            head_dim,
+            ctrl.format(),
+            ctrl.reset_gen(),
+        );
+        let mat_len = head_dim.saturating_mul(head_dim);
+        let start = head_ix.saturating_mul(mat_len);
+        let end = start.saturating_add(mat_len);
+        if let Some(layer) = self.layers.get(layer_ix)
+            && let Some(s_slice) = layer.state_mat.get(start..end)
+        {
+            tracker.seed_state(s_slice);
+        }
+        self.probe = Some(tracker);
     }
 
     /// Bytes fixos ocupados pelos estados recorrentes das camadas em RAM.
@@ -2677,13 +2754,16 @@ impl Rwkv7Llm {
     /// Núcleo compartilhado das `n_layers` camadas RWKV-7: lê `state.scratch.x_emb` e grava `state.scratch.x_out`.
     fn forward_from_x_emb(&self, state: &mut Rwkv7State) -> Result<(), LlmError> {
         let t_total = prof_start!();
-        #[allow(unused_mut)]
+        #[allow(unused_mut, clippy::let_unit_value)]
         let mut t = t_total;
 
         let d = self.cfg.d_model;
         let eps = self.cfg.layer_norm_eps;
         let gn_eps = self.cfg.group_norm_eps;
         let hd = self.cfg.head_dim;
+        if state.probe_control.is_some() {
+            state.sync_probe_from_control(self.cfg.n_layers, d / hd.max(1), hd);
+        }
 
         let scratch = &mut state.scratch;
         layer_norm_into(&scratch.x_emb, &self.ln_in, eps, &mut scratch.x);
@@ -2809,6 +2889,10 @@ impl Rwkv7Llm {
 
             // Estado matricial WKV-7 diretamente em f32 (cada head 64×64 = 16 KiB na L1d).
             let head_mat_len = hd * hd;
+            let probe_head = state
+                .probe
+                .as_ref()
+                .and_then(|p| (p.layer_ix() == layer_idx).then_some(p.head_ix()));
             for (head, s_mat) in layer_state
                 .state_mat
                 .chunks_exact_mut(head_mat_len)
@@ -2838,6 +2922,23 @@ impl Rwkv7Llm {
                     &mut scratch.ak_head,
                     &mut scratch.y_head,
                 );
+
+                if probe_head == Some(head)
+                    && let Some(tracker) = state.probe.as_mut()
+                {
+                    let tap = WkvProbeTap {
+                        layer_ix: layer_idx,
+                        head_ix: head,
+                        r: &scratch.r[off..off + hd],
+                        w_decay: &scratch.w_decay_head,
+                        k_hat: &scratch.k_hat_head,
+                        v: &scratch.v[off..off + hd],
+                        kk: &scratch.kk_head,
+                        a: &scratch.a_vec[off..off + hd],
+                        y_ref: &scratch.y_head,
+                    };
+                    tracker.record_single(&tap, s_mat);
+                }
 
                 group_norm_and_bonus(
                     &scratch.y_head,
@@ -3000,6 +3101,9 @@ impl Rwkv7Llm {
         let eps = self.cfg.layer_norm_eps;
         let gn_eps = self.cfg.group_norm_eps;
         let hd = self.cfg.head_dim;
+        if state.probe_control.is_some() {
+            state.sync_probe_from_control(self.cfg.n_layers, d / hd.max(1), hd);
+        }
 
         let scratch = &mut state.scratch;
         for (emb, x_dst) in c4.x_emb.iter().zip(c4.x.iter_mut()) {
@@ -3286,6 +3390,10 @@ impl Rwkv7Llm {
 
             // Regra Delta WKV7: `head` por fora mantém cada bloco 64×64 (16 KiB) quente na L1 por 4 passos
             let head_mat_len = hd * hd;
+            let probe_head = state
+                .probe
+                .as_ref()
+                .and_then(|p| (p.layer_ix() == layer_idx).then_some(p.head_ix()));
             for (head, s_mat) in layer_state
                 .state_mat
                 .chunks_exact_mut(head_mat_len)
@@ -3316,6 +3424,23 @@ impl Rwkv7Llm {
                         &mut scratch.ak_head,
                         &mut scratch.y_head,
                     );
+
+                    if probe_head == Some(head)
+                        && let Some(tracker) = state.probe.as_mut()
+                    {
+                        let tap = WkvProbeTap {
+                            layer_ix: layer_idx,
+                            head_ix: head,
+                            r: &c4.r[t][off..off + hd],
+                            w_decay: &scratch.w_decay_head,
+                            k_hat: &scratch.k_hat_head,
+                            v: &c4.v[t][off..off + hd],
+                            kk: &scratch.kk_head,
+                            a: &c4.a_vec[t][off..off + hd],
+                            y_ref: &scratch.y_head,
+                        };
+                        tracker.record_chunk4(t, &tap, s_mat);
+                    }
 
                     group_norm_and_bonus(
                         &scratch.y_head,

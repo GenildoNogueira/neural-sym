@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::Instant;
@@ -8,6 +8,7 @@ use std::time::Instant;
 use ns_llm::ChatSamplingConfig;
 use ns_llm::rwkv7::Rwkv7Llm;
 use ns_llm::telemetry::LiveStepSnapshot;
+use ns_llm::wkv_probe::ProbeControl;
 
 const SYSTEM_PROMPT: &str = "You are a helpful, clear, and direct AI assistant. Answer the user naturally in the same language they use.";
 
@@ -55,16 +56,23 @@ pub struct EngineHandle {
     pub rx: Receiver<EngineEvent>,
     pub cancel: Arc<AtomicBool>,
     pub telemetry_active: Arc<AtomicBool>,
+    pub probe_control: Arc<AtomicU32>,
 }
 
-pub fn spawn_engine(model_dir: String, initial_telemetry: bool) -> EngineHandle {
+pub fn spawn_engine(
+    model_dir: String,
+    initial_telemetry: bool,
+    initial_probe: ProbeControl,
+) -> EngineHandle {
     let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCommand>();
     let (evt_tx, evt_rx) = mpsc::channel::<EngineEvent>();
     let cancel = Arc::new(AtomicBool::new(false));
     let telemetry_active = Arc::new(AtomicBool::new(initial_telemetry));
+    let probe_control = Arc::new(AtomicU32::new(initial_probe.pack()));
 
     let cancel_worker = Arc::clone(&cancel);
     let telemetry_worker = Arc::clone(&telemetry_active);
+    let probe_worker = Arc::clone(&probe_control);
 
     thread::spawn(move || {
         let path = PathBuf::from(&model_dir);
@@ -91,6 +99,7 @@ pub fn spawn_engine(model_dir: String, initial_telemetry: bool) -> EngineHandle 
             }
         };
         session.set_no_think(true);
+        session.set_probe_control(Some(probe_worker));
 
         let cfg = model.config();
         let n_heads = cfg.d_model / cfg.head_dim.max(1);
@@ -175,5 +184,6 @@ pub fn spawn_engine(model_dir: String, initial_telemetry: bool) -> EngineHandle 
         rx: evt_rx,
         cancel,
         telemetry_active,
+        probe_control,
     }
 }

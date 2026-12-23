@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Duration;
 
@@ -14,6 +14,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 use ns_llm::telemetry::{LiveStepSnapshot, TokenOrigin};
+use ns_llm::wkv_probe::{FixedFormat, ProbeControl};
 
 use crate::engine::{EngineCommand, EngineEvent, spawn_engine};
 
@@ -80,6 +81,7 @@ pub struct StudioView {
     pub next_tok_id: u64,
     pub view_mode: ViewMode,
     pub heatmap_metric: HeatmapMetric,
+    pub probe_control: ProbeControl,
     pub no_think: bool,
     pub greedy: bool,
     pub dark_mode: bool,
@@ -99,6 +101,7 @@ pub struct StudioView {
     evt_rx: Receiver<EngineEvent>,
     cancel_flag: Arc<AtomicBool>,
     telemetry_active: Arc<AtomicBool>,
+    probe_control_atomic: Arc<AtomicU32>,
     _subscriptions: Vec<Subscription>,
     _poll_task: Task<()>,
 }
@@ -110,7 +113,13 @@ impl StudioView {
         });
 
         let initial_mode = ViewMode::Chat;
-        let handle = spawn_engine(model_dir.clone(), !matches!(initial_mode, ViewMode::Chat));
+        let initial_probe = ProbeControl::new(true, FixedFormat::Q4f12, 0, 0, 0);
+        let telemetry_on = !matches!(initial_mode, ViewMode::Chat);
+        let handle = spawn_engine(
+            model_dir.clone(),
+            telemetry_on,
+            initial_probe.with_enabled(initial_probe.is_enabled() && telemetry_on),
+        );
 
         let sub = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
@@ -140,6 +149,7 @@ impl StudioView {
             next_tok_id: 1,
             view_mode: initial_mode,
             heatmap_metric: HeatmapMetric::Delta,
+            probe_control: initial_probe,
             no_think: true,
             greedy: false,
             dark_mode: true,
@@ -159,6 +169,7 @@ impl StudioView {
             evt_rx: handle.rx,
             cancel_flag: handle.cancel,
             telemetry_active: handle.telemetry_active,
+            probe_control_atomic: handle.probe_control,
             _subscriptions: vec![sub],
             _poll_task: poll_task,
         }
@@ -174,6 +185,7 @@ impl StudioView {
         self.view_mode = mode;
         self.telemetry_active
             .store(!matches!(mode, ViewMode::Chat), Ordering::Relaxed);
+        self.sync_probe_atomic();
         cx.notify();
     }
 
@@ -214,6 +226,7 @@ impl StudioView {
         self.status_text = "Inferencia em andamento...".to_owned();
         self.telemetry_active
             .store(!matches!(self.view_mode, ViewMode::Chat), Ordering::Relaxed);
+        self.sync_probe_atomic();
 
         let _ = self.cmd_tx.send(EngineCommand::Send {
             prompt: trimmed,
@@ -222,6 +235,84 @@ impl StudioView {
         });
         self.chat_scroll.scroll_to_bottom();
         cx.notify();
+    }
+
+    pub(crate) fn sync_probe_atomic(&self) {
+        let active = self.probe_control.is_enabled() && !matches!(self.view_mode, ViewMode::Chat);
+        self.probe_control_atomic.store(
+            self.probe_control.with_enabled(active).pack(),
+            Ordering::Relaxed,
+        );
+    }
+
+    pub(crate) fn set_probe_control(&mut self, next: ProbeControl, cx: &mut Context<Self>) {
+        self.probe_control = next;
+        self.sync_probe_atomic();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_probe(&mut self, cx: &mut Context<Self>) {
+        let next = self
+            .probe_control
+            .with_enabled(!self.probe_control.is_enabled());
+        self.set_probe_control(next, cx);
+    }
+
+    pub(crate) fn set_probe_format(&mut self, format: FixedFormat, cx: &mut Context<Self>) {
+        let next = self.probe_control.with_format(format);
+        self.set_probe_control(next, cx);
+    }
+
+    pub(crate) fn step_probe_layer(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let n_layers = self.model_info.as_ref().map_or(24, |m| m.n_layers);
+        if n_layers == 0 {
+            return;
+        }
+        let cur = self.probe_control.layer_ix().min(n_layers - 1) as isize;
+        let next_layer = (cur + delta).rem_euclid(n_layers as isize) as usize;
+        let next = self
+            .probe_control
+            .with_target(next_layer, self.probe_control.head_ix());
+        self.set_probe_control(next, cx);
+    }
+
+    pub(crate) fn step_probe_head(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let n_heads = self.model_info.as_ref().map_or(32, |m| m.n_heads);
+        if n_heads == 0 {
+            return;
+        }
+        let cur = self.probe_control.head_ix().min(n_heads - 1) as isize;
+        let next_head = (cur + delta).rem_euclid(n_heads as isize) as usize;
+        let next = self
+            .probe_control
+            .with_target(self.probe_control.layer_ix(), next_head);
+        self.set_probe_control(next, cx);
+    }
+
+    pub(crate) fn resync_probe(&mut self, cx: &mut Context<Self>) {
+        let next = self.probe_control.bump_reset_gen();
+        self.set_probe_control(next, cx);
+    }
+
+    pub(crate) fn target_hottest_head(&mut self, cx: &mut Context<Self>) {
+        let Some(snap) = self.latest_snapshot.as_ref() else {
+            return;
+        };
+        if snap.n_heads == 0 || snap.head_deltas.is_empty() {
+            return;
+        }
+        let mut best_ix = 0_usize;
+        let mut best_val = f32::NEG_INFINITY;
+        for (ix, &val) in snap.head_deltas.iter().enumerate() {
+            if val > best_val {
+                best_val = val;
+                best_ix = ix;
+            }
+        }
+        let layer_ix = best_ix / snap.n_heads;
+        let head_ix = best_ix % snap.n_heads;
+        let next = self.probe_control.with_target(layer_ix, head_ix);
+        self.set_probe_control(next, cx);
     }
 
     pub fn stop_generation(&mut self, cx: &mut Context<Self>) {
@@ -298,7 +389,7 @@ impl StudioView {
                             last.content.push_str(&chunk);
                         }
                     }
-        self.chat_scroll.scroll_to_bottom();
+                    self.chat_scroll.scroll_to_bottom();
                 }
                 EngineEvent::Telemetry(mut snap) => {
                     if snap.head_deltas.iter().all(|&d| d == 0.0) {
@@ -368,7 +459,11 @@ impl StudioView {
                     let skip_str = ffn_sparsity
                         .map(|r| format!(" · FFN skip {:.1}%", r * 100.0))
                         .unwrap_or_default();
-                    let stop_str = if stopped_by_user { " · interrompido" } else { "" };
+                    let stop_str = if stopped_by_user {
+                        " · interrompido"
+                    } else {
+                        ""
+                    };
                     let meta = format!(
                         "prompt {prompt_tokens} tok · gen {generated_tokens} tok · {tps:.1} tok/s ({elapsed_ms:.0} ms){skip_str}{stop_str}"
                     );
@@ -379,7 +474,11 @@ impl StudioView {
                     }
                     self.status_text = format!(
                         "{} · {tps:.1} tok/s · estado O(1): {:.1} KiB",
-                        if stopped_by_user { "Interrompido" } else { "Pronto" },
+                        if stopped_by_user {
+                            "Interrompido"
+                        } else {
+                            "Pronto"
+                        },
                         state_bytes as f64 / 1024.0
                     );
                 }
